@@ -2465,3 +2465,185 @@ fn script_pairs_go_one_way_and_the_message_shows_five() {
     assert_eq!(f.len(), 1);
     assert_eq!(f[0].rule, Rule::QuoteNotFound);
 }
+
+#[test]
+fn math_spans_do_not_parse_intervals_as_citations() {
+    // Reference 5 exists on purpose: an interval like `[5, 50]` in math must
+    // neither flag 50 as unresolved nor resolve 5 as a citation (which would
+    // check the sentence's numbers against reference 5).
+    let fx = Fixture::new(
+        &[
+            reference("1", Some("full"), &["texts/1.txt"]),
+            reference("5", Some("abstract"), &["texts/5.txt"]),
+            reference("6", Some("full"), &["texts/6.txt"]),
+            reference("19", Some("full"), &["texts/19.txt"]),
+            reference("21", Some("full"), &["texts/21.txt"]),
+            reference("27", Some("full"), &["texts/27.txt"]),
+        ],
+        &[
+            ("texts/1.txt", "We study accuracy 12.3%.\n"),
+            ("texts/5.txt", "Unrelated paper text.\n"),
+            ("texts/6.txt", "Paper 6 text.\n"),
+            ("texts/19.txt", "Paper 19 text.\n"),
+            ("texts/21.txt", "Paper 21 text.\n"),
+            ("texts/27.txt", "Published benchmark 0.270 in Fact 5.3.\n"),
+        ],
+        "",
+    );
+    let md = "\
+Inline math $\\lambda^2 \\in [5, 50]$ and $[9, 50]$ and $S_{\\mathrm{pole},\\perp} \\in [0.93, 1.42]$.
+
+Multi-line inline math where $\\lambda^2 \\in
+[5, 50]$ holds.
+
+Single-line display math $$\\lambda^2 \\in [5, 50]$$ and multi-line:
+
+$$
+\\begin{aligned}
+\\lambda^2 &\\in [5, 50], \\\\
+- x &\\in [9, 50].
+\\end{aligned}
+$$
+
+LaTeX delimiters \\(f(x) \\in [5, 50]\\) and \\[\\lambda^2 \\in [9, 50]\\] and multi-line:
+
+\\[
+\\lambda^2 \\in [5, 50]
+\\]
+
+In a table:
+
+| Range | Citation |
+| --- | --- |
+| $\\lambda^2 \\in [5, 50]$ | [27](references.md#reference-27) |
+
+In a list and quote:
+
+- Item with $[9, 50]$ and $\\$5 + [5, 50]$ and \\$$[5, 50]$.
+
+> Quote with $\\lambda^2 \\in [5, 50]$ and [1].
+";
+    let f = fx.check(md);
+    let bad: Vec<&Finding> = f
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.rule,
+                Rule::CitationUnresolved | Rule::DepthInsufficient | Rule::NumberNotInSource
+            )
+        })
+        .collect();
+    assert!(bad.is_empty(), "{bad:#?}");
+
+    // Genuine citations outside math, next to math, after escaped `\$`, around
+    // inline code containing `$`, and between currency `$` amounts still parse
+    // and still flag genuinely unresolved keys.
+    let kept = "\
+See [1], [5, 6], [19]–[21], and [27](references.md#reference-27) with $\\lambda^2 \\in [5, 50]$[1].
+
+Escaped \\$5 [5, 99] and \\$10, and \\$a [93] and a\\$.
+
+Run `echo $HOME` and see [6, 98] and `$foo`.
+
+Costs rose from $5M [1] to $10M [97].
+
+Costs were ($5) [1] when ($\\lambda^2 \\in [9, 50]$) and [96].
+
+**$5** [1] and **$x \\in [9, 50]$** and [95].
+
+Costs were $5 [94].
+$$
+\\lambda^2 \\in [9, 50]
+$$
+
+For $f^*(x) \\in [5, 50]$ and $g^*(x) \\in [9, 50]$, see [92].
+
+Costs were $5 [91] and **$x \\in [9, 50]$** and *$y \\in [9, 50]$* and [$z \\in [9, 50]$](https://example.com).
+
+Costs were $5 [90]—$\\lambda^2 \\in [9, 50]$ and '$w \\in [9, 50]$' and <span>$u \\in [9, 50]$</span>.
+
+成本为$5 [89]，区间$[9, 50]$。
+
+Unclosed \\[foo] in this paragraph.
+
+Next paragraph has $\\lambda^2 \\in [5, 50]$ and [88], then \\[\\mu \\in [9, 50]\\].
+
+Same paragraph \\[bar] with $\\lambda^2 \\in [5, 50]$, [87], and \\[\\mu \\in [9, 50]\\].
+
+Derivatives $f'$[1] and $a^*$[1] and $0^-$[1] still close before citations.
+";
+    let f = fx.check(kept);
+    let mut unresolved: Vec<String> = f
+        .iter()
+        .filter(|f| f.rule == Rule::CitationUnresolved)
+        .map(|f| f.data["reference"].as_str().unwrap().to_string())
+        .collect();
+    unresolved.sort();
+    assert_eq!(
+        unresolved,
+        [
+            "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+        ],
+        "{f:#?}"
+    );
+}
+
+#[test]
+fn mixed_local_artifact_link_and_paper_citation_with_math() {
+    let refs = [reference("27", Some("full"), &["texts/27.txt"])];
+    let texts = [(
+        "texts/27.txt",
+        "Fact 5.3 reports benchmark 0.270 for the conditioned operator.\n",
+    )];
+    let linked_md = "At $\\lambda^2 \\in [5, 50]$ with $N = 360$ and $S_{\\mathrm{pole},\\perp} \\in [0.93, 1.42]$ ([`results.json`](experiments/results.json), Table 1), the value matches 0.270 in [27](references.md#reference-27).\n";
+    let unlinked_md = "At $\\lambda^2 \\in [5, 50]$ with $N = 360$ and $S_{\\mathrm{pole},\\perp} \\in [0.93, 1.42]$ (`results.json`, Table 1), the value matches 0.270 in [27](references.md#reference-27).\n";
+
+    // Default config keeps warn on missing numbers (including with a link),
+    // and never flags `[5, 50]` as an unresolved citation.
+    let off = Fixture::new(&refs, &texts, "");
+    let f = off.check(linked_md);
+    assert!(
+        !f.iter().any(|f| f.rule == Rule::CitationUnresolved),
+        "{f:#?}"
+    );
+    assert_eq!(
+        number_findings(&f),
+        [
+            ("360".into(), Severity::Warn),
+            ("0.93".into(), Severity::Warn),
+            ("1.42".into(), Severity::Warn),
+        ],
+        "{f:#?}"
+    );
+
+    // With `numbers.links_are_evidence = true`, a code-labelled local artifact
+    // link in the same sentence lowers those findings to info (`linked: true`),
+    // while plain unlinked mentions of `results.json` / Table 1 remain warn.
+    let on = Fixture::new(
+        &refs,
+        &texts,
+        "[claimcheck.numbers]\nlinks_are_evidence = true\n",
+    );
+    let f = on.check(linked_md);
+    assert_eq!(
+        number_findings(&f),
+        [
+            ("360".into(), Severity::Info),
+            ("0.93".into(), Severity::Info),
+            ("1.42".into(), Severity::Info),
+        ],
+        "{f:#?}"
+    );
+    assert!(f.iter().all(|f| f.data["linked"] == true));
+
+    let f = on.check(unlinked_md);
+    assert_eq!(
+        number_findings(&f),
+        [
+            ("360".into(), Severity::Warn),
+            ("0.93".into(), Severity::Warn),
+            ("1.42".into(), Severity::Warn),
+        ],
+        "{f:#?}"
+    );
+}

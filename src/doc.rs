@@ -1,8 +1,9 @@
 //! Markdown documents as blocks of plain text with citation markers.
 //!
-//! Citation patterns run on the raw Markdown. The CommonMark parser then
-//! yields the visible text of each leaf block (paragraph, list item, heading,
-//! table row); code, HTML, images and front matter are dropped. Visible
+//! The CommonMark parser yields the visible text of each leaf block
+//! (paragraph, list item, heading, table row); code, HTML, images and front
+//! matter are dropped. Citation patterns run on the raw Markdown outside
+//! LaTeX math spans (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`). Visible
 //! characters inside a citation's span collapse into one [`MARK`] character
 //! that points at the citation, so every later step sees `text MARK text`
 //! with the original byte offset of every character.
@@ -209,7 +210,389 @@ fn is_number_interval(keys: &str) -> bool {
     NUMBER_INTERVAL.is_match(keys)
 }
 
-fn find_citations(src: &str, patterns: &[CitationPattern]) -> Vec<Citation> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MathOpen {
+    Dollar { start: usize, depth: usize },
+    DoubleDollar(usize),
+    Paren { start: usize, depth: usize },
+    Bracket(usize),
+}
+
+fn is_escaped(src: &str, pos: usize) -> bool {
+    src.as_bytes()[..pos]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count()
+        % 2
+        == 1
+}
+
+/// True when `gap` contains a blank line (a line of only whitespace or
+/// blockquote `>` markers strictly between two newlines).
+fn has_blank_line(gap: &str) -> bool {
+    let mut lines = gap.split('\n');
+    lines.next();
+    let Some(mut prev) = lines.next() else {
+        return false;
+    };
+    for next in lines {
+        if prev
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'>'))
+        {
+            return true;
+        }
+        prev = next;
+    }
+    false
+}
+
+/// True when an unescaped `\]` appears in `src[after_open..]` before the next
+/// blank line or another unescaped `\[`. Keeps an unclosed escaped `\[foo]`
+/// from swallowing later inline math in the same paragraph.
+fn has_closing_bracket_before_blank(src: &str, after_open: usize) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = after_open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'>') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\n' {
+                    return false;
+                }
+                i += 1;
+            }
+            b'[' if is_escaped(src, i) => return false,
+            b']' if is_escaped(src, i) => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn can_open_inline_dollar(src: &str, pos: usize) -> bool {
+    src[pos + 1..]
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace())
+}
+
+fn can_close_inline_dollar(src: &str, pos: usize) -> bool {
+    let Some(prev) = src[..pos].chars().next_back() else {
+        return false;
+    };
+    if prev.is_whitespace()
+        || crate::normalize::is_cjk(prev)
+        || matches!(
+            prev,
+            '(' | '"'
+                | '（'
+                | '“'
+                | '‘'
+                | '「'
+                | '『'
+                | '【'
+                | '《'
+                | '«'
+                | '—'
+                | '–'
+                | '，'
+                | '。'
+                | '、'
+                | '：'
+                | '；'
+        )
+    {
+        return false;
+    }
+    let next = src[pos + 1..].chars().next();
+    if next.is_some_and(|c| c.is_ascii_digit() || c == '\\') {
+        return false;
+    }
+    // Wrapper delimiters (`*$x$*`, `'$x$'`, `[$x$]`, `-$x$`) immediately
+    // before an opening `$` followed by non-whitespace are not closing `$`s,
+    // while math endings (`$f'$`, `$a^*$`, `$0^-$`) still close.
+    if matches!(prev, '*' | '_' | '~' | '\'' | '[' | '-')
+        && next.is_some_and(|c| !c.is_whitespace())
+    {
+        let before_run = src[..pos]
+            .trim_end_matches(['*', '_', '~', '\'', '[', '-'])
+            .chars()
+            .next_back();
+        if before_run.is_none_or(|c| {
+            c.is_whitespace()
+                || crate::normalize::is_cjk(c)
+                || matches!(
+                    c,
+                    '(' | '"'
+                        | '（'
+                        | '“'
+                        | '‘'
+                        | '「'
+                        | '『'
+                        | '【'
+                        | '《'
+                        | '«'
+                        | '—'
+                        | '–'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '，'
+                        | '。'
+                        | '、'
+                        | '：'
+                        | '；'
+                        | ']'
+                        | ')'
+                )
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Byte spans of LaTeX math (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) in
+/// visible Markdown text, ignoring code spans, code blocks, HTML, front
+/// matter, images, link URLs and escaped `\$`.
+///
+/// Inline `$...$` follows Pandoc-style boundary checks so currency amounts
+/// such as `$5 [1] and $10 [2]` do not swallow prose between them. Returned
+/// spans are sorted and non-overlapping.
+fn find_math_spans(
+    src: &str,
+    events: &[(Event<'_>, std::ops::Range<usize>)],
+) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut open: Option<MathOpen> = None;
+    let mut skip: usize = 0;
+    // Tracks `Tag::Strong` and `Tag::Link` nesting only — not `Tag::Emphasis`
+    // or `Tag::Strikethrough`, since CommonMark pairs math operators (`*`, `_`,
+    // `~~`) across separate math spans.
+    let mut depth: usize = 0;
+    let mut last_leaf_end: usize = 0;
+    let mut after_inline_html = false;
+
+    let open_paren = |open: &mut Option<MathOpen>, start: usize, depth: usize| {
+        if matches!(
+            open,
+            None | Some(MathOpen::Dollar { .. } | MathOpen::Paren { .. })
+        ) {
+            *open = Some(MathOpen::Paren { start, depth });
+        }
+    };
+    let close_paren = |open: &mut Option<MathOpen>, spans: &mut Vec<(usize, usize)>, end: usize| {
+        if let Some(MathOpen::Paren { start, .. }) = *open {
+            spans.push((start, end));
+            *open = None;
+        }
+    };
+    let open_bracket = |open: &mut Option<MathOpen>, start: usize, after_open: usize| {
+        if !matches!(open, Some(MathOpen::DoubleDollar(_)))
+            && has_closing_bracket_before_blank(src, after_open)
+        {
+            *open = Some(MathOpen::Bracket(start));
+        }
+    };
+    let close_bracket =
+        |open: &mut Option<MathOpen>, spans: &mut Vec<(usize, usize)>, end: usize| {
+            if let Some(MathOpen::Bracket(start)) = *open {
+                spans.push((start, end));
+                *open = None;
+            }
+        };
+
+    for (event, range) in events {
+        if skip > 0 {
+            match event {
+                Event::Start(
+                    Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_) | Tag::Image { .. },
+                ) => skip += 1,
+                Event::End(
+                    TagEnd::CodeBlock
+                    | TagEnd::HtmlBlock
+                    | TagEnd::MetadataBlock(_)
+                    | TagEnd::Image,
+                ) => skip -= 1,
+                _ => {}
+            }
+            continue;
+        }
+        let is_leaf = matches!(
+            event,
+            Event::Text(_)
+                | Event::Code(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::InlineHtml(_)
+                | Event::Html(_)
+        );
+        if is_leaf {
+            if range.start > last_leaf_end && has_blank_line(&src[last_leaf_end..range.start]) {
+                open = None;
+                after_inline_html = false;
+            }
+            last_leaf_end = range.end;
+        }
+        match event {
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_)) => {
+                open = None;
+                depth = 0;
+                after_inline_html = false;
+                skip = 1;
+            }
+            Event::Start(Tag::Image { .. }) => {
+                skip = 1;
+            }
+            Event::Start(Tag::Heading { .. } | Tag::TableCell)
+            | Event::End(TagEnd::Heading(_) | TagEnd::TableCell)
+            | Event::Rule => {
+                open = None;
+                depth = 0;
+                after_inline_html = false;
+            }
+            Event::Start(Tag::Paragraph | Tag::Item | Tag::BlockQuote(_) | Tag::Table(_))
+            | Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::BlockQuote(_)) => {
+                if matches!(open, Some(MathOpen::Dollar { .. } | MathOpen::Paren { .. })) {
+                    open = None;
+                }
+                after_inline_html = false;
+            }
+            Event::Start(Tag::Strong | Tag::Link { .. }) => {
+                depth += 1;
+            }
+            Event::End(TagEnd::Strong | TagEnd::Link) => {
+                depth = depth.saturating_sub(1);
+                if matches!(
+                    open,
+                    Some(MathOpen::Dollar { depth: d, .. } | MathOpen::Paren { depth: d, .. })
+                        if depth < d
+                ) {
+                    open = None;
+                }
+            }
+            Event::InlineHtml(_) => {
+                after_inline_html = true;
+            }
+            Event::Code(_) | Event::SoftBreak | Event::HardBreak | Event::Html(_) => {
+                after_inline_html = false;
+            }
+            Event::Text(text) => {
+                let preceded_by_html = after_inline_html;
+                after_inline_html = false;
+                let raw = src.get(range.clone());
+                if raw != Some(text.as_ref()) {
+                    // HTML entities (such as `&#36;`) are never math delimiters;
+                    // also handle backslash escapes if the parser includes `\` in `range`.
+                    match raw {
+                        Some(r"\(") => open_paren(&mut open, range.start, depth),
+                        Some(r"\)") => close_paren(&mut open, &mut spans, range.end),
+                        Some(r"\[") => open_bracket(&mut open, range.start, range.end),
+                        Some(r"\]") => close_bracket(&mut open, &mut spans, range.end),
+                        _ => {}
+                    }
+                    continue;
+                }
+                let bytes = text.as_bytes();
+                let mut i = 0;
+                while i < bytes.len() {
+                    let pos = range.start + i;
+                    match bytes[i] {
+                        b'(' if is_escaped(src, pos) => {
+                            open_paren(&mut open, pos - 1, depth);
+                            i += 1;
+                        }
+                        b')' if is_escaped(src, pos) => {
+                            close_paren(&mut open, &mut spans, pos + 1);
+                            i += 1;
+                        }
+                        b'[' if is_escaped(src, pos) => {
+                            open_bracket(&mut open, pos - 1, pos + 1);
+                            i += 1;
+                        }
+                        b']' if is_escaped(src, pos) => {
+                            close_bracket(&mut open, &mut spans, pos + 1);
+                            i += 1;
+                        }
+                        b'$' => {
+                            if is_escaped(src, pos) {
+                                i += 1;
+                                continue;
+                            }
+                            let run_start = i;
+                            while i < bytes.len() && bytes[i] == b'$' {
+                                i += 1;
+                            }
+                            let run = i - run_start;
+                            if run >= 3 {
+                                continue;
+                            }
+                            if run == 2 {
+                                match open {
+                                    Some(MathOpen::DoubleDollar(start)) => {
+                                        spans.push((start, pos + 2));
+                                        open = None;
+                                    }
+                                    None
+                                    | Some(MathOpen::Dollar { .. } | MathOpen::Paren { .. }) => {
+                                        open = Some(MathOpen::DoubleDollar(pos));
+                                    }
+                                    Some(MathOpen::Bracket(_)) => {}
+                                }
+                            } else {
+                                match open {
+                                    None => {
+                                        if can_open_inline_dollar(src, pos) {
+                                            open = Some(MathOpen::Dollar { start: pos, depth });
+                                        }
+                                    }
+                                    Some(MathOpen::Dollar { start, depth: d }) => {
+                                        let html_boundary = run_start == 0 && preceded_by_html;
+                                        if depth == d
+                                            && !html_boundary
+                                            && can_close_inline_dollar(src, pos)
+                                        {
+                                            spans.push((start, pos + 1));
+                                            open = None;
+                                        } else if can_open_inline_dollar(src, pos) {
+                                            open = Some(MathOpen::Dollar { start: pos, depth });
+                                        } else {
+                                            open = None;
+                                        }
+                                    }
+                                    Some(
+                                        MathOpen::DoubleDollar(_)
+                                        | MathOpen::Paren { .. }
+                                        | MathOpen::Bracket(_),
+                                    ) => {}
+                                }
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+fn overlaps_span(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    let i = spans.partition_point(|&(_, e)| e <= start);
+    spans.get(i).is_some_and(|&(s, _)| s < end)
+}
+
+fn find_citations(
+    src: &str,
+    patterns: &[CitationPattern],
+    math: &[(usize, usize)],
+) -> Vec<Citation> {
     let mut found: Vec<Citation> = Vec::new();
     for p in patterns {
         for caps in p.regex.captures_iter(src) {
@@ -219,6 +602,9 @@ fn find_citations(src: &str, patterns: &[CitationPattern]) -> Vec<Citation> {
             // `[3](url)` is an inline link. The label of a reference-style link
             // (`[text][3]`) never reaches the visible text, so it never becomes a marker.
             if src[span.end()..].starts_with('(') {
+                continue;
+            }
+            if overlaps_span(math, span.start(), span.end()) {
                 continue;
             }
             let keys = match (caps.name("key"), caps.name("keys")) {
@@ -484,13 +870,16 @@ fn under_headings(blocks: &[Block], headings: &[String]) -> Vec<bool> {
 
 impl Doc {
     pub fn parse(src: String, patterns: &[CitationPattern], reference_headings: &[String]) -> Doc {
-        let citations = find_citations(&src, patterns);
         let mut line_starts = vec![0];
         line_starts.extend(src.match_indices('\n').map(|(i, _)| i + 1));
         let opts = Options::ENABLE_TABLES
             | Options::ENABLE_FOOTNOTES
             | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+        let events: Vec<(Event<'_>, std::ops::Range<usize>)> =
+            Parser::new_ext(&src, opts).into_offset_iter().collect();
+        let math = find_math_spans(&src, &events);
+        let citations = find_citations(&src, patterns, &math);
         let mut b = Builder {
             src: &src,
             citations: &citations,
@@ -503,7 +892,7 @@ impl Doc {
             lists: Vec::new(),
             link_stack: Vec::new(),
         };
-        for (event, range) in Parser::new_ext(&src, opts).into_offset_iter() {
+        for (event, range) in events {
             b.event(event, range);
         }
         b.flush();
@@ -926,5 +1315,44 @@ mod tests {
             Some(("Hypothesis".to_string(), false))
         );
         assert_eq!(leading_label(&d.blocks[2]), None);
+    }
+
+    #[test]
+    fn math_spans_hide_intervals_and_preserve_outer_citations() {
+        let d = doc(
+            "Range $\\lambda^2 \\in [5, 50]$ and $[9, 50]$; cite [1] and [5, 6].\n\
+             Display $$\\lambda^2 \\in [7, 8]$$, \\([11, 12]\\), \\[[13, 14]\\], \\\\$[15, 16]$.\n\
+             CJK 区间$[17, 18]$与文献[19]–[21]。\n\
+             Escaped \\$5 [22] and \\$10; code `$x` [23] and `$y`; link [a](https://e.com/$x) [24] [b](https://e.com/$y).\n\
+             Triple $$$ [25] $$$ and unclosed \\[ [26] and unclosed \\( [27].\n",
+        );
+        let keys: Vec<Vec<String>> = d.citations.iter().map(|c| c.keys.clone()).collect();
+        let want: Vec<Vec<&str>> = vec![
+            vec!["1"],
+            vec!["5", "6"],
+            vec!["19"],
+            vec!["21"],
+            vec!["22"],
+            vec!["23"],
+            vec!["24"],
+            vec!["25"],
+            vec!["26"],
+            vec!["27"],
+        ];
+        assert_eq!(keys, want);
+
+        // Even a loose custom pattern that matches decimal intervals skips math spans.
+        let cfg = Config::from_toml(
+            Path::new("/p"),
+            "[claimcheck.citations]\npatterns = ['\\[(?P<keys>[\\d., ]+)\\]']\n",
+        )
+        .unwrap();
+        let d = Doc::parse(
+            "In $S_{\\mathrm{pole},\\perp} \\in [0.93, 1.42]$ cite [27].\n".to_string(),
+            &cfg.citations,
+            &cfg.reference_list.headings,
+        );
+        let keys: Vec<Vec<String>> = d.citations.iter().map(|c| c.keys.clone()).collect();
+        assert_eq!(keys, [vec!["27".to_string()]]);
     }
 }

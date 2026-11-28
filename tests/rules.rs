@@ -2555,6 +2555,22 @@ Costs were $5 [94].
 $$
 \\lambda^2 \\in [9, 50]
 $$
+
+For $f^*(x) \\in [5, 50]$ and $g^*(x) \\in [9, 50]$, see [92].
+
+Costs were $5 [91] and **$x \\in [9, 50]$** and *$y \\in [9, 50]$* and [$z \\in [9, 50]$](https://example.com).
+
+Costs were $5 [90]—$\\lambda^2 \\in [9, 50]$ and '$w \\in [9, 50]$' and <span>$u \\in [9, 50]$</span>.
+
+成本为$5 [89]，区间$[9, 50]$。
+
+Unclosed \\[foo] in this paragraph.
+
+Next paragraph has $\\lambda^2 \\in [5, 50]$ and [88], then \\[\\mu \\in [9, 50]\\].
+
+Same paragraph \\[bar] with $\\lambda^2 \\in [5, 50]$, [87], and \\[\\mu \\in [9, 50]\\].
+
+Derivatives $f'$[1] and $a^*$[1] and $0^-$[1] still close before citations.
 ";
     let f = fx.check(kept);
     let mut unresolved: Vec<String> = f
@@ -2565,7 +2581,9 @@ $$
     unresolved.sort();
     assert_eq!(
         unresolved,
-        ["93", "94", "95", "96", "97", "98", "99"],
+        [
+            "87", "88", "89", "90", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+        ],
         "{f:#?}"
     );
 }

@@ -228,6 +228,52 @@ fn is_escaped(src: &str, pos: usize) -> bool {
         == 1
 }
 
+/// True when `gap` contains a blank line (a line of only whitespace or
+/// blockquote `>` markers strictly between two newlines).
+fn has_blank_line(gap: &str) -> bool {
+    let mut lines = gap.split('\n');
+    lines.next();
+    let Some(mut prev) = lines.next() else {
+        return false;
+    };
+    for next in lines {
+        if prev
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'>'))
+        {
+            return true;
+        }
+        prev = next;
+    }
+    false
+}
+
+/// True when an unescaped `\]` appears in `src[after_open..]` before the next
+/// blank line or another unescaped `\[`. Keeps an unclosed escaped `\[foo]`
+/// from swallowing later inline math in the same paragraph.
+fn has_closing_bracket_before_blank(src: &str, after_open: usize) -> bool {
+    let bytes = src.as_bytes();
+    let mut i = after_open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'>') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\n' {
+                    return false;
+                }
+                i += 1;
+            }
+            b'[' if is_escaped(src, i) => return false,
+            b']' if is_escaped(src, i) => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn can_open_inline_dollar(src: &str, pos: usize) -> bool {
     src[pos + 1..]
         .chars()
@@ -236,14 +282,79 @@ fn can_open_inline_dollar(src: &str, pos: usize) -> bool {
 }
 
 fn can_close_inline_dollar(src: &str, pos: usize) -> bool {
-    let ok_prev = src[..pos].chars().next_back().is_some_and(|c| {
-        !c.is_whitespace() && !matches!(c, '(' | '"' | '（' | '“' | '‘' | '「' | '『')
-    });
-    let ok_next = src[pos + 1..]
-        .chars()
-        .next()
-        .is_none_or(|c| !c.is_ascii_digit());
-    ok_prev && ok_next
+    let Some(prev) = src[..pos].chars().next_back() else {
+        return false;
+    };
+    if prev.is_whitespace()
+        || crate::normalize::is_cjk(prev)
+        || matches!(
+            prev,
+            '(' | '"'
+                | '（'
+                | '“'
+                | '‘'
+                | '「'
+                | '『'
+                | '【'
+                | '《'
+                | '«'
+                | '—'
+                | '–'
+                | '，'
+                | '。'
+                | '、'
+                | '：'
+                | '；'
+        )
+    {
+        return false;
+    }
+    let next = src[pos + 1..].chars().next();
+    if next.is_some_and(|c| c.is_ascii_digit() || c == '\\') {
+        return false;
+    }
+    // Wrapper delimiters (`*$x$*`, `'$x$'`, `[$x$]`, `-$x$`) immediately
+    // before an opening `$` followed by non-whitespace are not closing `$`s,
+    // while math endings (`$f'$`, `$a^*$`, `$0^-$`) still close.
+    if matches!(prev, '*' | '_' | '~' | '\'' | '[' | '-')
+        && next.is_some_and(|c| !c.is_whitespace())
+    {
+        let before_run = src[..pos]
+            .trim_end_matches(['*', '_', '~', '\'', '[', '-'])
+            .chars()
+            .next_back();
+        if before_run.is_none_or(|c| {
+            c.is_whitespace()
+                || crate::normalize::is_cjk(c)
+                || matches!(
+                    c,
+                    '(' | '"'
+                        | '（'
+                        | '“'
+                        | '‘'
+                        | '「'
+                        | '『'
+                        | '【'
+                        | '《'
+                        | '«'
+                        | '—'
+                        | '–'
+                        | ','
+                        | ';'
+                        | ':'
+                        | '，'
+                        | '。'
+                        | '、'
+                        | '：'
+                        | '；'
+                        | ']'
+                        | ')'
+                )
+        }) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Byte spans of LaTeX math (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`) in
@@ -260,7 +371,12 @@ fn find_math_spans(
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut open: Option<MathOpen> = None;
     let mut skip: usize = 0;
+    // Tracks `Tag::Strong` and `Tag::Link` nesting only — not `Tag::Emphasis`
+    // or `Tag::Strikethrough`, since CommonMark pairs math operators (`*`, `_`,
+    // `~~`) across separate math spans.
     let mut depth: usize = 0;
+    let mut last_leaf_end: usize = 0;
+    let mut after_inline_html = false;
 
     let open_paren = |open: &mut Option<MathOpen>, start: usize, depth: usize| {
         if matches!(
@@ -276,11 +392,10 @@ fn find_math_spans(
             *open = None;
         }
     };
-    let open_bracket = |open: &mut Option<MathOpen>, start: usize| {
-        if matches!(
-            open,
-            None | Some(MathOpen::Dollar { .. } | MathOpen::Paren { .. })
-        ) {
+    let open_bracket = |open: &mut Option<MathOpen>, start: usize, after_open: usize| {
+        if !matches!(open, Some(MathOpen::DoubleDollar(_)))
+            && has_closing_bracket_before_blank(src, after_open)
+        {
             *open = Some(MathOpen::Bracket(start));
         }
     };
@@ -308,10 +423,27 @@ fn find_math_spans(
             }
             continue;
         }
+        let is_leaf = matches!(
+            event,
+            Event::Text(_)
+                | Event::Code(_)
+                | Event::SoftBreak
+                | Event::HardBreak
+                | Event::InlineHtml(_)
+                | Event::Html(_)
+        );
+        if is_leaf {
+            if range.start > last_leaf_end && has_blank_line(&src[last_leaf_end..range.start]) {
+                open = None;
+                after_inline_html = false;
+            }
+            last_leaf_end = range.end;
+        }
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::MetadataBlock(_)) => {
                 open = None;
                 depth = 0;
+                after_inline_html = false;
                 skip = 1;
             }
             Event::Start(Tag::Image { .. }) => {
@@ -322,19 +454,19 @@ fn find_math_spans(
             | Event::Rule => {
                 open = None;
                 depth = 0;
+                after_inline_html = false;
             }
             Event::Start(Tag::Paragraph | Tag::Item | Tag::BlockQuote(_) | Tag::Table(_))
             | Event::End(TagEnd::Paragraph | TagEnd::Item | TagEnd::BlockQuote(_)) => {
                 if matches!(open, Some(MathOpen::Dollar { .. } | MathOpen::Paren { .. })) {
                     open = None;
                 }
+                after_inline_html = false;
             }
-            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. }) => {
+            Event::Start(Tag::Strong | Tag::Link { .. }) => {
                 depth += 1;
             }
-            Event::End(
-                TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link,
-            ) => {
+            Event::End(TagEnd::Strong | TagEnd::Link) => {
                 depth = depth.saturating_sub(1);
                 if matches!(
                     open,
@@ -344,7 +476,15 @@ fn find_math_spans(
                     open = None;
                 }
             }
+            Event::InlineHtml(_) => {
+                after_inline_html = true;
+            }
+            Event::Code(_) | Event::SoftBreak | Event::HardBreak | Event::Html(_) => {
+                after_inline_html = false;
+            }
             Event::Text(text) => {
+                let preceded_by_html = after_inline_html;
+                after_inline_html = false;
                 let raw = src.get(range.clone());
                 if raw != Some(text.as_ref()) {
                     // HTML entities (such as `&#36;`) are never math delimiters;
@@ -352,7 +492,7 @@ fn find_math_spans(
                     match raw {
                         Some(r"\(") => open_paren(&mut open, range.start, depth),
                         Some(r"\)") => close_paren(&mut open, &mut spans, range.end),
-                        Some(r"\[") => open_bracket(&mut open, range.start),
+                        Some(r"\[") => open_bracket(&mut open, range.start, range.end),
                         Some(r"\]") => close_bracket(&mut open, &mut spans, range.end),
                         _ => {}
                     }
@@ -372,7 +512,7 @@ fn find_math_spans(
                             i += 1;
                         }
                         b'[' if is_escaped(src, pos) => {
-                            open_bracket(&mut open, pos - 1);
+                            open_bracket(&mut open, pos - 1, pos + 1);
                             i += 1;
                         }
                         b']' if is_escaped(src, pos) => {
@@ -411,8 +551,12 @@ fn find_math_spans(
                                             open = Some(MathOpen::Dollar { start: pos, depth });
                                         }
                                     }
-                                    Some(MathOpen::Dollar { start, .. }) => {
-                                        if can_close_inline_dollar(src, pos) {
+                                    Some(MathOpen::Dollar { start, depth: d }) => {
+                                        let html_boundary = run_start == 0 && preceded_by_html;
+                                        if depth == d
+                                            && !html_boundary
+                                            && can_close_inline_dollar(src, pos)
+                                        {
                                             spans.push((start, pos + 1));
                                             open = None;
                                         } else if can_open_inline_dollar(src, pos) {

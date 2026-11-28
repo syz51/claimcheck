@@ -189,6 +189,7 @@ A severity override sets the severity of every finding of the rule, whatever sev
 Citation patterns run on the raw Markdown, so link syntax such as `[3](references.md#reference-3)` is seen as written. Several things are not citations:
 
 - citations inside code spans, code blocks, HTML or front matter;
+- citations inside LaTeX math spans (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`), such as closed intervals like `$\lambda^2 \in [5, 50]$`; escaped `\$`, inline code and currency amounts (`$5 [1] and $10`) do not start math spans;
 - an inline link whose text happens to be a number, as in `[3](https://example.org)`;
 - bracketed intervals that start at zero or below, such as `[0, 1]` or `[-3, 0]`. `[1, 2]` reads as two citations;
 - bracketed intervals of numbers with thousands separators, such as the confidence interval `[118,900, 188,900]`. Each item must have thousands separators, and a comma plus a space must separate the items. This applies to every pattern with a `keys` group. `[487,598]` and `[323,579–583,590]` have no space after their commas, so they stay citations.

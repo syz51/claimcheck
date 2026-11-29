@@ -1224,23 +1224,62 @@ fn month_like_words_and_measurement_words_do_not_mask_numbers() {
 #[test]
 fn math_locator_words_and_abbreviations_stay_masked() {
     let fx = basic();
-    // Uncited prose naming mathematical theorem/fact/remark locators must not fire uncited-claim.
-    let md = "Fact 5.3, Remark 8.10, Prop. 8.18, Thm. 1.3, Lem. 8.9, Cor. 2, Def. 3.1, Hyp. 3.4, Conjecture 2.1, Observation 4.2, and Gate 5 summarize the reduction.\n";
+    // Uncited prose naming mathematical theorem/fact/remark locators (including decimals and >=100
+    // integers, singular and plural abbreviations) must not split sentences or fire uncited-claim.
+    let md = "Fact 5.3, Facts 5.4 and 5.5, Remark 8.10, Rem. 8.11, Rems. 8.12 and 8.13, \
+              Prop. 8.18, Props. 8.19 and 8.20, Thm. 1.3, Thms. 1.4 and 1.5, \
+              Lem. 8.9, Lems. 8.10 and 8.11, Cor. 2.1, Cors. 2.2 and 2.3, \
+              Def. 3.1, Defs. 3.2 and 3.3, Hyp. 3.4, Hyps. 3.5 and 3.6, \
+              Conjecture 2.1, Conj. 2.2, Conjs. 2.3 and 2.4, \
+              Observation 4.2, Obs. 4.3, Gate 105, and Gates 106 and 107 summarize the reduction.\n";
     let f = fx.check(md);
     assert!(
         f.is_empty(),
         "unexpected findings for math locators: {f:#?}"
     );
 
-    // Real quantities next to a math locator are still checked (never masked).
-    let with_qty = "Fact 5.3 improves the bound by 12.5%.\n";
-    let f_qty = fx.check(with_qty);
+    // Real quantities next to a math locator or after lowercase "in fact" / "gate" stay checked.
+    for (line, want) in [
+        ("Fact 5.3 improves the bound by 12.5%.\n", "12.5%"),
+        ("In fact 12.5 seconds elapsed.\n", "12.5"),
+        ("In fact 345 samples failed.\n", "345"),
+        ("The transistor switches at gate 1.2 V.\n", "1.2"),
+    ] {
+        let f_qty = fx.check(line);
+        assert_eq!(
+            rules(&f_qty),
+            [(Rule::UncitedClaim, Severity::Warn)],
+            "{line}: {f_qty:#?}"
+        );
+        assert!(
+            f_qty[0].message.contains(want),
+            "{line}: {}",
+            f_qty[0].message
+        );
+    }
+
+    // Ordinary words matching locator abbreviations ("REM.", "props.[1]") still end sentences.
+    let rem_md = "During sleep [1], subjects enter REM. Accuracy dropped by 15%.\n";
+    let f_rem = fx.check(rem_md);
     assert_eq!(
-        rules(&f_qty),
+        rules(&f_rem),
         [(Rule::UncitedClaim, Severity::Warn)],
-        "{f_qty:#?}"
+        "{f_rem:#?}"
     );
-    assert!(f_qty[0].message.contains("12.5%"), "{}", f_qty[0].message);
+    assert!(f_rem[0].message.contains("15%"), "{}", f_rem[0].message);
+
+    let props_md = "The component passes props.[1] Our system outperforms every baseline.\n";
+    let f_props = fx.check(props_md);
+    assert_eq!(
+        rules(&f_props),
+        [(Rule::UncitedClaim, Severity::Warn)],
+        "{f_props:#?}"
+    );
+    assert!(
+        f_props[0].message.contains("outperforms"),
+        "{}",
+        f_props[0].message
+    );
 }
 
 #[test]

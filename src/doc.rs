@@ -924,7 +924,8 @@ impl Doc {
 const ABBREVIATIONS: &[&str] = &[
     "e.g", "i.e", "et al", "al", "vs", "cf", "fig", "figs", "sec", "secs", "eq", "eqs", "no",
     "nos", "vol", "pp", "p", "ch", "approx", "resp", "incl", "dr", "mr", "ms", "mrs", "prof", "st",
-    "jr", "ref", "refs", "tab", "app", "est", "ca", "viz",
+    "jr", "ref", "refs", "tab", "app", "est", "ca", "viz", "thm", "thms", "lem", "lems", "prop",
+    "props", "cor", "cors", "def", "defs", "rem", "rems", "hyp", "hyps", "conj", "conjs", "obs",
 ];
 
 fn is_closing(c: char) -> bool {

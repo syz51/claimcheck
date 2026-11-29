@@ -2040,7 +2040,7 @@ static MASKS: LazyLock<Vec<(MaskKind, Regex)>> = LazyLock::new(|| {
     const MON: &str = r"(?:0?[1-9]|1[0-2])";
     const YEAR: &str = r"(?:19|20)\d{2}";
     const LOC: &str = r"[a-z]?\.?[1-9]\d*(?:\.\d+)*[a-z]?";
-    let section_words = r"sections?|secs?\.|tables?|tabs?\.|figures?|figs?\.|appendix|appendices|app\.|equations?|eqs?\.|algorithms?|alg\.|chapters?|ch\.|lemmas?|theorems?|definitions?|propositions?|corollar(?:y|ies)|steps?|lines?|pages?|pp?\.|nos?\.|refs?\.|references?|items?|versions?|v\.|examples?|rows?|columns?|cols?\.|questions?|q|rq|footnotes?|notes?|exhibits?|parts?|annex|rules?|articles?|art\.|paragraphs?|para\.|claims?|hypothes[ie]s|stages?|phases?|rounds?|runs?|iterations?|epochs?|layers?|seed|sources?|ids?|identifiers?";
+    let section_words = r"sections?|secs?\.|tables?|tabs?\.|figures?|figs?\.|appendix|appendices|app\.|equations?|eqs?\.|algorithms?|alg\.|chapters?|ch\.|lemmas?|lems?\.|theorems?|thms?\.|definitions?|defs?\.|propositions?|props?\.|corollar(?:y|ies)|cors?\.|facts?|remarks?|rems?\.|conjectures?|conjs?\.|observations?|obs\.|steps?|lines?|pages?|pp?\.|nos?\.|refs?\.|references?|items?|versions?|v\.|examples?|rows?|columns?|cols?\.|questions?|q|rq|footnotes?|notes?|exhibits?|parts?|annex|rules?|articles?|art\.|paragraphs?|para\.|claims?|hypothes[ie]s|hyps?\.|gates?|stages?|phases?|rounds?|runs?|iterations?|epochs?|layers?|seed|sources?|ids?|identifiers?";
     use MaskKind::{Date, Identifier, Locator, Name};
     [
         (Identifier, r"(?i)\b(?:https?://|www\.)\S+".to_string()),

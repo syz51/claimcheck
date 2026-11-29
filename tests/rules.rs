@@ -1222,6 +1222,28 @@ fn month_like_words_and_measurement_words_do_not_mask_numbers() {
 }
 
 #[test]
+fn math_locator_words_and_abbreviations_stay_masked() {
+    let fx = basic();
+    // Uncited prose naming mathematical theorem/fact/remark locators must not fire uncited-claim.
+    let md = "Fact 5.3, Remark 8.10, Prop. 8.18, Thm. 1.3, Lem. 8.9, Cor. 2, Def. 3.1, Hyp. 3.4, Conjecture 2.1, Observation 4.2, and Gate 5 summarize the reduction.\n";
+    let f = fx.check(md);
+    assert!(
+        f.is_empty(),
+        "unexpected findings for math locators: {f:#?}"
+    );
+
+    // Real quantities next to a math locator are still checked (never masked).
+    let with_qty = "Fact 5.3 improves the bound by 12.5%.\n";
+    let f_qty = fx.check(with_qty);
+    assert_eq!(
+        rules(&f_qty),
+        [(Rule::UncitedClaim, Severity::Warn)],
+        "{f_qty:#?}"
+    );
+    assert!(f_qty[0].message.contains("12.5%"), "{}", f_qty[0].message);
+}
+
+#[test]
 fn large_decimals_and_decimal_ranges_are_not_dates() {
     let fx = basic();
     assert_eq!(

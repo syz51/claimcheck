@@ -927,6 +927,14 @@ const ABBREVIATIONS: &[&str] = &[
     "jr", "ref", "refs", "tab", "app", "est", "ca", "viz",
 ];
 
+/// Mathematical locator abbreviations (`Prop. 8.18`, `Rem. 8.10`, `Thm. 1.3`).
+/// Only suppress a sentence break when immediately followed by whitespace and a
+/// digit, so ordinary words like `REM.` or `props.[1]` still end sentences.
+const LOCATOR_ABBREVIATIONS: &[&str] = &[
+    "thm", "thms", "lem", "lems", "prop", "props", "cor", "cors", "def", "defs", "rem", "rems",
+    "hyp", "hyps", "conj", "conjs", "obs",
+];
+
 fn is_closing(c: char) -> bool {
     matches!(
         c,
@@ -1022,6 +1030,15 @@ fn abbreviation_before(chars: &[PChar], dot: usize) -> bool {
     }
     if ABBREVIATIONS.contains(&word.as_str()) {
         return true;
+    }
+    if LOCATOR_ABBREVIATIONS.contains(&word.as_str()) {
+        let next_direct = chars[dot + 1..]
+            .iter()
+            .map(|p| p.c)
+            .find(|c| !c.is_whitespace());
+        if next_direct.is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
     }
     // "et al."
     word == "al"

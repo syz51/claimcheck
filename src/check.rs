@@ -2040,7 +2040,7 @@ static MASKS: LazyLock<Vec<(MaskKind, Regex)>> = LazyLock::new(|| {
     const MON: &str = r"(?:0?[1-9]|1[0-2])";
     const YEAR: &str = r"(?:19|20)\d{2}";
     const LOC: &str = r"[a-z]?\.?[1-9]\d*(?:\.\d+)*[a-z]?";
-    let section_words = r"sections?|secs?\.|tables?|tabs?\.|figures?|figs?\.|appendix|appendices|app\.|equations?|eqs?\.|algorithms?|alg\.|chapters?|ch\.|lemmas?|theorems?|definitions?|propositions?|corollar(?:y|ies)|steps?|lines?|pages?|pp?\.|nos?\.|refs?\.|references?|items?|versions?|v\.|examples?|rows?|columns?|cols?\.|questions?|q|rq|footnotes?|notes?|exhibits?|parts?|annex|rules?|articles?|art\.|paragraphs?|para\.|claims?|hypothes[ie]s|stages?|phases?|rounds?|runs?|iterations?|epochs?|layers?|seed|sources?|ids?|identifiers?";
+    let section_words = r"sections?|secs?\.|tables?|tabs?\.|figures?|figs?\.|appendix|appendices|app\.|equations?|eqs?\.|algorithms?|alg\.|chapters?|ch\.|lemmas?|lems?\.|theorems?|thms?\.|definitions?|defs?\.|propositions?|props?\.|corollar(?:y|ies)|cors?\.|remarks?|rems?\.|conjectures?|conjs?\.|observations?|obs\.|steps?|lines?|pages?|pp?\.|nos?\.|refs?\.|references?|items?|versions?|v\.|examples?|rows?|columns?|cols?\.|questions?|q|rq|footnotes?|notes?|exhibits?|parts?|annex|rules?|articles?|art\.|paragraphs?|para\.|claims?|hypothes[ie]s|hyps?\.|stages?|phases?|rounds?|runs?|iterations?|epochs?|layers?|seed|sources?|ids?|identifiers?";
     use MaskKind::{Date, Identifier, Locator, Name};
     [
         (Identifier, r"(?i)\b(?:https?://|www\.)\S+".to_string()),
@@ -2060,6 +2060,8 @@ static MASKS: LazyLock<Vec<(MaskKind, Regex)>> = LazyLock::new(|| {
         (Date, format!(r"(?i)\b{DAY}(?:st|nd|rd|th)?\s*{MONTH}(?:,?\s*{YEAR})?\b")),
         (Date, format!(r"(?i)\b{MONTH}\s*{DAY}(?:st|nd|rd|th)?(?:,?\s*{YEAR})?\b")),
         (Locator, format!(r"(?i)(?:§+\s*|\b(?:{section_words})\s*)(?:{LOC})(?:\s*(?:[-,&/]|and|to|or)\s*(?:{LOC}))*")),
+        // Title-case only so lowercase prose ("in fact 12.5 seconds", "at gate 1.2 V") stays checked.
+        (Locator, format!(r"\b(?:Facts?|Gates?)\s+(?:{LOC})(?:\s*(?:[-,&/]|and|to|or)\s*(?:{LOC}))*")),
         // Chinese ordinals, alone or as a range: 第3章, 第 176 页, 第120-135页,
         // 第3节至第5节. A locator word alone (卷12, 表3) is no
         // mask: the same characters end common words (问卷1200份, 发表1200篇).

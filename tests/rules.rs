@@ -3023,10 +3023,13 @@ fn depth_insufficient_exempts_finance_gains_compounds() {
         );
     }
 
-    // Punctuation-separated non-compounds and true result-claim uses still trigger.
+    // Punctuation-separated non-compounds, citation/link-separated words, and
+    // true result-claim uses still trigger.
     for text in [
         "For capital, gains remain material [@sialm].\n",
         "The strategy yields gains over baselines [@sialm].\n",
+        "Reallocating capital [@sialm] gains over baselines.\n",
+        "Changing tax [see Table 1](t.md) gains over baselines [@sialm].\n",
     ] {
         let f = fx.check(text);
         assert_eq!(

@@ -437,11 +437,26 @@ pub fn has_modal(text: &str) -> bool {
 /// comparative result claim.
 const GAINS_COMPOUND_PREFIXES: &[&str] = &["capital", "tax", "realized", "unrealized"];
 
-fn is_finance_gains_compound(re: &Regex, text: &str, m: regex::Match<'_>) -> bool {
-    let Some(kw) = re
-        .captures_at(text, m.start())
+fn keyword_match<'t>(re: &Regex, text: &'t str, m: regex::Match<'t>) -> Option<regex::Match<'t>> {
+    re.captures_at(text, m.start())
         .and_then(|c| c.iter().skip(1).flatten().next())
-    else {
+}
+
+fn is_finance_gains_compound(
+    re: &Regex,
+    text: &str,
+    m: regex::Match<'_>,
+    map: Option<&[usize]>,
+) -> bool {
+    if !m
+        .as_str()
+        .as_bytes()
+        .windows(4)
+        .any(|w| w.eq_ignore_ascii_case(b"gain"))
+    {
+        return false;
+    }
+    let Some(kw) = keyword_match(re, text, m) else {
         return false;
     };
     let kw_str = kw.as_str();
@@ -459,15 +474,46 @@ fn is_finance_gains_compound(re: &Regex, text: &str, m: regex::Match<'_>) -> boo
     if at + prev_word.len() != trimmed.len() {
         return false;
     }
-    GAINS_COMPOUND_PREFIXES
+    if !GAINS_COMPOUND_PREFIXES
         .iter()
         .any(|p| prev_word.eq_ignore_ascii_case(p))
+    {
+        return false;
+    }
+    if let Some(map) = map {
+        let ws_chars = text[trimmed.len()..kw.start()].chars().count();
+        let prev_idx = map[trimmed.len() - 1];
+        let kw_idx = map[kw.start()];
+        if kw_idx.saturating_sub(prev_idx) != ws_chars + 1 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Matches of `re` in `text` that are not within three words after a modal,
 /// not hyphenated to another word, and not an exempted finance/tax "gains"
 /// compound noun phrase.
 pub fn asserted_matches<'t>(re: &Regex, text: &'t str) -> Vec<regex::Match<'t>> {
+    asserted_matches_inner(re, text, None)
+}
+
+/// Like [`asserted_matches`], but also accepts the byte-to-block-character
+/// map from [`crate::doc::Block::claim_text`] so words separated by a stripped
+/// citation or link are not treated as an adjacent compound noun phrase.
+pub fn asserted_matches_mapped<'t>(
+    re: &Regex,
+    text: &'t str,
+    map: &[usize],
+) -> Vec<regex::Match<'t>> {
+    asserted_matches_inner(re, text, Some(map))
+}
+
+fn asserted_matches_inner<'t>(
+    re: &Regex,
+    text: &'t str,
+    map: Option<&[usize]>,
+) -> Vec<regex::Match<'t>> {
     let hyphen = |c: char| matches!(c, '-' | '\u{2010}' | '\u{2011}');
     re.find_iter(text)
         .filter(|m| {
@@ -485,7 +531,7 @@ pub fn asserted_matches<'t>(re: &Regex, text: &'t str) -> Vec<regex::Match<'t>> 
                     .is_some_and(char::is_alphanumeric);
             !joined_before && !joined_after
         })
-        .filter(|m| !is_finance_gains_compound(re, text, *m))
+        .filter(|m| !is_finance_gains_compound(re, text, *m, map))
         .filter(|m| {
             !words_at(&text[..m.start()])
                 .rev()
@@ -534,9 +580,7 @@ pub fn phrase_regex(phrases: &[String]) -> Result<Option<Regex>, regex::Error> {
 /// The phrase of a match `m` of a [`phrase_regex`] in `text`, without the
 /// boundary characters around it.
 pub fn keyword_of<'t>(re: &Regex, text: &'t str, m: regex::Match<'t>) -> &'t str {
-    re.captures_at(text, m.start())
-        .and_then(|c| c.iter().skip(1).flatten().next())
-        .map_or(m.as_str(), |k| k.as_str())
+    keyword_match(re, text, m).map_or(m.as_str(), |k| k.as_str())
 }
 
 /// Finds `research.toml` by walking up from `start`.

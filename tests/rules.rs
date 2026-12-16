@@ -2708,3 +2708,290 @@ fn mixed_local_artifact_link_and_paper_citation_with_math() {
         "{f:#?}"
     );
 }
+
+#[test]
+fn latex_thousands_separators_match_source_numbers() {
+    let fx = Fixture::new(
+        &[reference("1", Some("full"), &["texts/1.txt"])],
+        &[(
+            "texts/1.txt",
+            "The sample covers 106,994 observations, 8,800 firms, 16,704 events, 1,234,567 rows, -2,500 loss, and 12,345.67 total.\n",
+        )],
+        "",
+    );
+    let md = "The sample covers $106{,}994$ observations, $8{,}800$ firms, $16{,}704$ events, $1{,}234{,}567$ rows, $-2{,}500$ loss, and $12{,}345.67$ total [1].\n";
+    let f = fx.check(md);
+    assert!(f.is_empty(), "{f:#?}");
+
+    // A missing LaTeX-separated number is still reported as a single number.
+    let f = fx.check("The sample covers $99{,}123$ observations [1].\n");
+    assert_eq!(
+        number_findings(&f),
+        [("99{,}123".into(), Severity::Warn)],
+        "{f:#?}"
+    );
+
+    // Non-thousands 1{,}2 stays separate (both below min_integer 100); 105{,}20
+    // checks 105 rather than joining into 10520.
+    assert!(fx.check("Pairs $1{,}2$ occur [1].\n").is_empty());
+    let f = fx.check("Values $105{,}20$ occur [1].\n");
+    assert_eq!(
+        number_findings(&f),
+        [("105".into(), Severity::Warn)],
+        "{f:#?}"
+    );
+}
+
+fn abstract_ref(
+    key: &str,
+    depth: Option<&str>,
+    texts: &[&str],
+    abstract_text: Option<&str>,
+    abstract_source: Option<&str>,
+) -> serde_json::Value {
+    let mut r = reference(key, depth, texts);
+    if let Some(a) = abstract_text {
+        r["abstract"] = json!(a);
+    }
+    if let Some(s) = abstract_source {
+        r["abstract_source"] = json!(s);
+    }
+    r
+}
+
+#[test]
+fn abstract_fallback_verifies_numbers_when_texts_missing() {
+    let abs = "Returns drop 58% post-publication; mean error is 8.016 and annual return is +0.082 across 106,994 stocks.";
+    let fx = Fixture::new(
+        &[
+            abstract_ref("1", Some("abstract"), &[], Some(abs), Some("openalex")),
+            abstract_ref(
+                "2",
+                Some("abstract"),
+                &["texts/missing.txt"],
+                Some(abs),
+                Some("openalex"),
+            ),
+        ],
+        &[],
+        "",
+    );
+
+    // Exact match (including LaTeX {,} thousands) verifies without source-text-missing.
+    let f = fx.check("Post-publication decay is 58% across $106{,}994$ stocks [1].\n");
+    assert_eq!(
+        rules(&f),
+        [(Rule::DepthInsufficient, Severity::Info)],
+        "{f:#?}"
+    );
+
+    // Near-matches (rounded and fraction-as-percent) verify against the abstract as info.
+    let f = fx.check("Mean error is 8.02 and annual return is 8.2% [1].\n");
+    assert_eq!(
+        number_findings(&f),
+        [
+            ("8.02".into(), Severity::Info),
+            ("8.2%".into(), Severity::Info),
+        ],
+        "{f:#?}"
+    );
+    assert!(
+        !f.iter().any(|f| f.rule == Rule::SourceTextMissing),
+        "{f:#?}"
+    );
+    let rounded = f
+        .iter()
+        .find(|f| f.rule == Rule::NumberNotInSource && f.data["number"] == "8.02")
+        .unwrap();
+    assert_eq!(
+        rounded.message,
+        "8.02 is rounded from 8.016 in the abstract of reference 1"
+    );
+    assert_eq!(rounded.data["match"]["kind"], "rounded");
+    assert_eq!(rounded.data["match"]["value"], "8.016");
+    assert_eq!(rounded.data["match"]["path"], "registry");
+    assert_eq!(rounded.data["match"]["line"], 1);
+    assert_eq!(rounded.data["match"]["abstract"], true);
+    assert_eq!(rounded.data["match"]["abstract_source"], "openalex");
+    assert_eq!(rounded.evidence[0].path, "registry");
+
+    // Numbers missing from the abstract still emit source-text-missing (not number-not-in-source).
+    let f = fx.check("Post-publication decay is 58% and volatility is 33.3% [1].\n");
+    let missing: Vec<&Finding> = f
+        .iter()
+        .filter(|f| f.rule == Rule::SourceTextMissing)
+        .collect();
+    assert_eq!(missing.len(), 1, "{f:#?}");
+    assert_eq!(missing[0].data["numbers"], json!(["33.3%"]));
+    assert!(
+        !f.iter().any(|f| f.rule == Rule::NumberNotInSource),
+        "{f:#?}"
+    );
+
+    // Unreadable texts file also falls back to verified abstract for numbers,
+    // and missing numbers keep the missing text path evidence.
+    let f = fx.check("Post-publication decay is 58% [2].\n");
+    assert!(
+        !f.iter().any(|f| f.rule == Rule::SourceTextMissing),
+        "{f:#?}"
+    );
+    let f = fx.check("Volatility is 33.3% [2].\n");
+    let missing = f
+        .iter()
+        .find(|f| f.rule == Rule::SourceTextMissing)
+        .expect("missing finding");
+    assert_eq!(missing.evidence[0].path, "texts/missing.txt");
+
+    // Quotations still require full source texts, not abstract.
+    let f = fx.check("They write “Returns drop 58% post-publication” [1].\n");
+    assert!(
+        f.iter().any(|f| f.rule == Rule::SourceTextMissing),
+        "{f:#?}"
+    );
+}
+
+#[test]
+fn abstract_fallback_requires_non_empty_abstract_and_abstract_source() {
+    let fx = Fixture::new(
+        &[
+            abstract_ref(
+                "no_src",
+                Some("abstract"),
+                &[],
+                Some("Returns drop 58%."),
+                None,
+            ),
+            abstract_ref(
+                "blank_src",
+                Some("abstract"),
+                &[],
+                Some("Returns drop 58%."),
+                Some("   "),
+            ),
+            abstract_ref(
+                "blank_abs",
+                Some("abstract"),
+                &[],
+                Some("   "),
+                Some("openalex"),
+            ),
+            abstract_ref(
+                "has_text",
+                Some("full"),
+                &["texts/t.txt"],
+                Some("Returns drop 58%."),
+                Some("openalex"),
+            ),
+        ],
+        &[("texts/t.txt", "Only 12.3% appears in the body.\n")],
+        "",
+    );
+
+    for key in ["no_src", "blank_src", "blank_abs"] {
+        let f = fx.check(&format!("Post-publication decay is 58% [@{key}].\n"));
+        assert!(
+            f.iter().any(|f| f.rule == Rule::SourceTextMissing),
+            "{key}: {f:#?}"
+        );
+    }
+
+    // When readable texts exist, abstract fallback is not used.
+    let f = fx.check("Post-publication decay is 58% [@has_text].\n");
+    assert_eq!(
+        number_findings(&f),
+        [("58%".into(), Severity::Warn)],
+        "{f:#?}"
+    );
+
+    // Mixed citations: one reference with full text and one with abstract-only.
+    let mix = Fixture::new(
+        &[
+            reference("1", Some("full"), &["texts/t.txt"]),
+            abstract_ref(
+                "2",
+                Some("abstract"),
+                &[],
+                Some("Returns drop 58%."),
+                Some("openalex"),
+            ),
+        ],
+        &[("texts/t.txt", "Only 12.3% appears in the body.\n")],
+        "",
+    );
+    let f = mix.check("Body has 12.3% and abstract has 58% [1, 2].\n");
+    assert_eq!(
+        rules(&f),
+        [(Rule::DepthInsufficient, Severity::Info)],
+        "{f:#?}"
+    );
+    let f = mix.check("Body has 12.3% and missing 33.3% [1, 2].\n");
+    let missing: Vec<&Finding> = f
+        .iter()
+        .filter(|f| f.rule == Rule::SourceTextMissing)
+        .collect();
+    assert_eq!(missing.len(), 1, "{f:#?}");
+    assert_eq!(missing[0].data["numbers"], json!(["33.3%"]));
+    assert_eq!(missing[0].data["missing_text"], json!(["2"]));
+}
+
+#[test]
+fn abstract_fallback_follows_duplicate_of_survivor_and_preserves_depth() {
+    let mut dup = reference("dup", Some("abstract"), &[]);
+    dup["duplicate_of"] = json!("surv");
+    let surv = abstract_ref(
+        "surv",
+        Some("abstract"),
+        &[],
+        Some("Returns drop 58% post-publication; mean error is 8.016."),
+        Some("semantic_scholar"),
+    );
+    let fx = Fixture::new(&[surv, dup], &[], "");
+
+    // Duplicate without texts verifies exact number against survivor's abstract.
+    let f = fx.check("Post-publication decay is 58% [@dup].\n");
+    assert_eq!(
+        rules(&f),
+        [
+            (Rule::CitationDuplicate, Severity::Warn),
+            (Rule::DepthInsufficient, Severity::Info),
+        ],
+        "{f:#?}"
+    );
+
+    // Near-match through survivor carries survivors metadata and abstract provenance.
+    let f = fx.check("Mean error is 8.02 [@dup].\n");
+    let near = f
+        .iter()
+        .find(|f| f.rule == Rule::NumberNotInSource)
+        .expect("near match");
+    assert_eq!(near.severity, Severity::Info);
+    assert_eq!(near.data["survivors"], json!({"dup": "surv"}));
+    assert_eq!(near.data["match"]["abstract"], true);
+    assert_eq!(near.data["match"]["abstract_source"], "semantic_scholar");
+    assert_eq!(near.data["match"]["line"], 1);
+    assert!(
+        !f.iter().any(|f| f.rule == Rule::SourceTextMissing),
+        "{f:#?}"
+    );
+
+    // Missing number through survivor still emits source-text-missing.
+    let f = fx.check("Volatility is 99.1% [@dup].\n");
+    let missing = f
+        .iter()
+        .find(|f| f.rule == Rule::SourceTextMissing)
+        .expect("missing text");
+    assert_eq!(missing.data["survivors"], json!({"dup": "surv"}));
+    assert!(
+        !f.iter().any(|f| f.rule == Rule::NumberNotInSource),
+        "{f:#?}"
+    );
+
+    // depth-insufficient error for result claim keyword is completely preserved
+    // even though 58% is verified against the abstract.
+    let f = fx.check("The study shows that returns drop 58% [@surv].\n");
+    assert_eq!(
+        rules(&f),
+        [(Rule::DepthInsufficient, Severity::Error)],
+        "{f:#?}"
+    );
+}

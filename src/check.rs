@@ -1,7 +1,7 @@
 //! The rules, applied to one parsed document at a time.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -16,6 +16,32 @@ use crate::registry::{Depth, Registry};
 use crate::script;
 use crate::source::{IndexedText, TextEntry, hex};
 
+/// A registry entry's verified abstract, indexed at most once per run.
+struct AbstractEntry {
+    text: String,
+    source: String,
+    line: usize,
+    cell: OnceLock<Arc<IndexedText>>,
+}
+
+impl AbstractEntry {
+    fn new(text: String, source: String, line: usize) -> AbstractEntry {
+        AbstractEntry {
+            text,
+            source,
+            line,
+            cell: OnceLock::new(),
+        }
+    }
+
+    fn get(&self) -> Arc<IndexedText> {
+        Arc::clone(
+            self.cell
+                .get_or_init(|| Arc::new(IndexedText::new(self.text.clone()))),
+        )
+    }
+}
+
 /// Registry, configuration and the shared source-text cache for one run.
 pub struct Project {
     pub cfg: Config,
@@ -23,6 +49,9 @@ pub struct Project {
     pub texts: Vec<TextEntry>,
     /// Registry index → indexes into `texts`.
     ref_texts: Vec<Vec<usize>>,
+    /// Registry index → lazily indexed verified abstract, when both `abstract`
+    /// and `abstract_source` are non-empty.
+    ref_abstracts: Vec<Option<AbstractEntry>>,
     /// Resolved `source.path` → the survivor of the only entry that names
     /// the file; `None` when several entries name it or the chain is broken.
     notes: HashMap<std::path::PathBuf, Option<usize>>,
@@ -50,6 +79,15 @@ impl Project {
             }
             ref_texts.push(ids);
         }
+        let ref_abstracts = registry
+            .refs
+            .iter()
+            .map(|r| {
+                r.verified_abstract().map(|(text, source)| {
+                    AbstractEntry::new(text.to_string(), source.to_string(), r.line)
+                })
+            })
+            .collect();
         let mut named: HashMap<std::path::PathBuf, Vec<usize>> = HashMap::new();
         for (i, r) in registry.refs.iter().enumerate() {
             if let Some(path) = &r.source_path {
@@ -76,6 +114,7 @@ impl Project {
             registry,
             texts,
             ref_texts,
+            ref_abstracts,
             notes,
         }
     }
@@ -111,6 +150,16 @@ impl Project {
                 e.get().text.as_ref().ok().map(|t| (e, Arc::clone(t)))
             })
             .collect()
+    }
+
+    /// Verified abstract of a reference (or its `duplicate_of` survivor), used
+    /// for number verification only when the reference has no readable `texts`.
+    fn abstract_of(&self, r: usize) -> Option<(&AbstractEntry, Arc<IndexedText>)> {
+        let src = self.text_source(r);
+        let entry = self.ref_abstracts[src]
+            .as_ref()
+            .or_else(|| self.ref_abstracts[r].as_ref())?;
+        Some((entry, entry.get()))
     }
 
     /// Findings about the registry's text files, for files this run needed.
@@ -1139,15 +1188,20 @@ impl<'a> Ctx<'a> {
     ) {
         let sentence = quote_excerpt(sentence, 200);
         let linked = linked && self.p.cfg.numbers.links_are_evidence;
-        let texts: Vec<(usize, &TextEntry, Arc<IndexedText>)> = refs
-            .iter()
-            .flat_map(|&r| self.p.texts_of(r).into_iter().map(move |(e, t)| (r, e, t)))
-            .collect();
-        let missing: Vec<&str> = refs
-            .iter()
-            .filter(|&&r| self.p.texts_of(r).is_empty())
-            .map(|&r| self.key(r))
-            .collect();
+        let mut texts: Vec<(usize, &TextEntry, Arc<IndexedText>)> = Vec::new();
+        let mut abstracts: Vec<(usize, &AbstractEntry, Arc<IndexedText>)> = Vec::new();
+        let mut missing: Vec<&str> = Vec::new();
+        for &r in refs {
+            let ref_texts = self.p.texts_of(r);
+            if ref_texts.is_empty() {
+                missing.push(self.key(r));
+                if let Some((e, t)) = self.p.abstract_of(r) {
+                    abstracts.push((r, e, t));
+                }
+            } else {
+                texts.extend(ref_texts.into_iter().map(|(e, t)| (r, e, t)));
+            }
+        }
         let keys: Vec<&str> = refs.iter().map(|&r| self.key(r)).collect();
         let survivors = self.survivors(refs);
         let mut unverifiable: Vec<&str> = Vec::new();
@@ -1155,6 +1209,10 @@ impl<'a> Ctx<'a> {
         // and those texts' paths.
         let mut changed_nums: Vec<&str> = Vec::new();
         let mut changed_paths: Vec<&str> = Vec::new();
+        enum NearSource<'b> {
+            Text(&'b TextEntry, usize),
+            Abstract(&'b AbstractEntry),
+        }
         for n in nums {
             self.stats.numbers_checked += 1;
             let cfg = &self.p.cfg.numbers;
@@ -1162,14 +1220,25 @@ impl<'a> Ctx<'a> {
             let near_in = |t: &IndexedText| {
                 t.near_number(&n.tok, &n.context, cfg.context_window, cfg.match_rounded)
             };
-            if texts.iter().any(|(_, e, t)| !e.changed() && exact(t)) {
+            if texts.iter().any(|(_, e, t)| !e.changed() && exact(t))
+                || abstracts.iter().any(|(_, _, t)| exact(t))
+            {
                 self.stats.numbers_found += 1;
                 continue;
             }
             let near = texts
                 .iter()
                 .filter(|(_, e, _)| !e.changed())
-                .find_map(|(r, e, t)| near_in(t).map(|m| (*r, *e, m)));
+                .find_map(|(r, e, t)| {
+                    near_in(t).map(|(how, value, src_line)| {
+                        (*r, NearSource::Text(e, src_line), how, value)
+                    })
+                })
+                .or_else(|| {
+                    abstracts.iter().find_map(|(r, e, t)| {
+                        near_in(t).map(|(how, value, _)| (*r, NearSource::Abstract(e), how, value))
+                    })
+                });
             if near.is_none() {
                 let in_changed: Vec<&str> = texts
                     .iter()
@@ -1186,7 +1255,7 @@ impl<'a> Ctx<'a> {
                     continue;
                 }
             }
-            if let Some((r, e, (how, value, src_line))) = near {
+            if let Some((r, src, how, value)) = near {
                 self.stats.numbers_found += 1;
                 let key = self.key(r);
                 let how_text = match how {
@@ -1199,8 +1268,29 @@ impl<'a> Ctx<'a> {
                         format!("is rounded from {value} as a percentage")
                     }
                 };
+                let (where_text, match_data, evidence) = match src {
+                    NearSource::Text(e, src_line) => (
+                        "source text",
+                        json!({"kind": how.as_str(), "reference": key, "path": e.display, "line": src_line, "value": value}),
+                        vec![Evidence {
+                            path: e.display.clone(),
+                            locator: format!("line {src_line}: {value}"),
+                        }],
+                    ),
+                    NearSource::Abstract(e) => (
+                        "abstract",
+                        json!({"kind": how.as_str(), "reference": key, "path": "registry", "line": e.line, "value": value, "abstract": true, "abstract_source": e.source}),
+                        vec![Evidence {
+                            path: "registry".into(),
+                            locator: format!(
+                                "line {}, abstract from {}: {value}",
+                                e.line, e.source
+                            ),
+                        }],
+                    ),
+                };
                 let msg = format!(
-                    "{} {how_text} in the source text of {}",
+                    "{} {how_text} in the {where_text} of {}",
                     n.shown,
                     refs_list(&[key])
                 );
@@ -1209,17 +1299,10 @@ impl<'a> Ctx<'a> {
                 data.insert("sentence".into(), json!(sentence));
                 data.insert("value".into(), json!(n.tok.signed()));
                 data.insert("references".into(), json!(keys));
-                data.insert(
-                    "match".into(),
-                    json!({"kind": how.as_str(), "reference": key, "path": e.display, "line": src_line, "value": value}),
-                );
+                data.insert("match".into(), match_data);
                 if !survivors.is_empty() {
                     data.insert("survivors".into(), Value::Object(survivors.clone()));
                 }
-                let evidence = vec![Evidence {
-                    path: e.display.clone(),
-                    locator: format!("line {src_line}: {value}"),
-                }];
                 self.emit(
                     Rule::NumberNotInSource,
                     Severity::Info,

@@ -3,7 +3,7 @@
 //! The scanner runs on normalized characters (see [`crate::normalize`]), so
 //! full-width digits are already ASCII and dash variants are `-`. A token's
 //! canonical value drops thousands separators, leading zeros and trailing
-//! fractional zeros: `1,234`, `1234` and `1234.0` all become `1234`; `.5` and
+//! fractional zeros: `1,234`, `1{,}234`, `1234` and `1234.0` all become `1234`; `.5` and
 //! `0.50` become `0.5`. Percent signs and spacing do not change the value, so
 //! `12.3%`, `12.3 %` and a table cell `12.3` match. A minus sign is kept
 //! apart: a negative number in a document needs a negative number in the
@@ -413,13 +413,25 @@ pub fn scan(chars: &[char]) -> Vec<NumTok> {
             int.push(chars[i]);
             i += 1;
         }
-        // Thousands groups: ",ddd" not followed by another digit, after at most three digits.
-        let group = |i: usize| at(i) == Some(',') && (1..=3).all(|k| digit(i + k)) && !digit(i + 4);
-        if int.len() <= 3 && group(i) {
+        // Thousands groups: ",ddd" or LaTeX "{,}ddd" not followed by another
+        // digit, after one to three digits.
+        let group = |i: usize| {
+            let sep = if at(i) == Some(',') {
+                1
+            } else if at(i) == Some('{') && at(i + 1) == Some(',') && at(i + 2) == Some('}') {
+                3
+            } else {
+                return None;
+            };
+            ((0..3).all(|k| digit(i + sep + k)) && !digit(i + sep + 3)).then_some(sep)
+        };
+        if (1..=3).contains(&int.len())
+            && let Some(sep) = group(i)
+        {
             separated = true;
-            while group(i) {
-                int.extend(&chars[i + 1..i + 4]);
-                i += 4;
+            while group(i) == Some(sep) {
+                int.extend(&chars[i + sep..i + sep + 3]);
+                i += sep + 3;
             }
         }
         let mut frac = String::new();
@@ -579,6 +591,25 @@ mod tests {
         assert_eq!(values(".5 0.50 00.5"), ["0.5", "0.5", "0.5"]);
         assert_eq!(values("12,345,678"), ["12345678"]);
         assert_eq!(values("1,2"), ["1", "2"]);
+    }
+
+    #[test]
+    fn latex_braced_comma_thousands_separators() {
+        assert_eq!(values("$106{,}994$"), ["106994"]);
+        assert_eq!(values("$8{,}800$ and $16{,}704$"), ["8800", "16704"]);
+        assert_eq!(values("1{,}234{,}567"), ["1234567"]);
+        let t = one("$106{,}994.50$");
+        assert_eq!(t.value, "106994.5");
+        assert!(t.separated && t.decimal && t.places == 2);
+        let neg = one("$-8{,}800$");
+        assert_eq!(neg.value, "8800");
+        assert!(neg.negative && neg.separated);
+        // Non-thousands stay separate, matching plain commas.
+        assert_eq!(values("1{,}2"), ["1", "2"]);
+        assert_eq!(values("1{,}23"), ["1", "23"]);
+        assert_eq!(values("1{,}2345"), ["1", "2345"]);
+        assert_eq!(values("1234{,}567"), ["1234", "567"]);
+        assert_eq!(values("1,234{,}567"), ["1234", "567"]);
     }
 
     #[test]

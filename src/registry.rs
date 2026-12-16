@@ -54,12 +54,33 @@ pub struct Reference {
     pub year: Option<i64>,
     pub depth: Option<Depth>,
     pub texts: Vec<TextRef>,
+    /// Registry `abstract` text, when present.
+    pub abstract_text: Option<String>,
+    /// Provenance of `abstract` in the registry (`abstract_source`), when present.
+    pub abstract_source: Option<String>,
     pub duplicate_of: Option<String>,
     /// `source.path`: the file the entry was built from, relative to the
     /// project root, as written in the registry.
     pub source_path: Option<String>,
     /// 1-based line in the registry file.
     pub line: usize,
+}
+
+impl Reference {
+    /// Returns `(abstract, abstract_source)` when both fields are present and
+    /// non-empty (ignoring surrounding whitespace).
+    pub fn verified_abstract(&self) -> Option<(&str, &str)> {
+        let text = self
+            .abstract_text
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())?;
+        let source = self
+            .abstract_source
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((text, source))
+    }
 }
 
 #[derive(Debug)]
@@ -94,6 +115,10 @@ struct RawRef {
     depth: Option<Depth>,
     #[serde(default)]
     texts: Option<Vec<RawText>>,
+    #[serde(default, rename = "abstract")]
+    abstract_text: Option<String>,
+    #[serde(default)]
+    abstract_source: Option<String>,
     #[serde(default)]
     duplicate_of: Option<String>,
     #[serde(default)]
@@ -159,6 +184,8 @@ impl Registry {
                         sha256: t.sha256,
                     })
                     .collect(),
+                abstract_text: raw.abstract_text,
+                abstract_source: raw.abstract_source,
                 duplicate_of: raw.duplicate_of,
                 source_path: raw.source.and_then(|s| s.path),
                 line: lineno,
@@ -258,5 +285,25 @@ mod tests {
     fn depth_is_ordered() {
         assert!(Depth::Abstract < Depth::Method);
         assert!(Depth::Full < Depth::Reproduced);
+    }
+
+    #[test]
+    fn parses_verified_abstract_fields() {
+        let text = [
+            r#"{"schema":"rf.reference/1","key":"1","abstract":"Returns drop 58%.","abstract_source":"openalex"}"#,
+            r#"{"schema":"rf.reference/1","key":"2","abstract":"Returns drop 58%."}"#,
+            r#"{"schema":"rf.reference/1","key":"3","abstract":"  ","abstract_source":"openalex"}"#,
+            r#"{"schema":"rf.reference/1","key":"4","abstract":"Returns drop 58%.","abstract_source":"  "}"#,
+            r#"{"schema":"rf.reference/1","key":"5","abstract":null,"abstract_source":null}"#,
+        ]
+        .join("\n");
+        let reg = Registry::parse(&text, "r.jsonl").unwrap();
+        assert_eq!(
+            reg.get("1").unwrap().verified_abstract(),
+            Some(("Returns drop 58%.", "openalex"))
+        );
+        for k in ["2", "3", "4", "5"] {
+            assert_eq!(reg.get(k).unwrap().verified_abstract(), None, "{k}");
+        }
     }
 }

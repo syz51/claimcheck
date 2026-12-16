@@ -68,6 +68,7 @@ The registry is a JSON Lines file with one reference per line, as written by `pa
 | `title`, `authors`, `year` | Compared with a document's own reference list. |
 | `depth` | How far the source was inspected: `metadata` < `abstract` < `method` < `full` < `artifact` < `reproduced`. Null means unknown. |
 | `texts[].path`, `texts[].sha256` | Extracted source text, relative to the project root, with an optional hash. |
+| `abstract`, `abstract_source` | Optional abstract text and its provenance (as written by `papers registry abstracts`). Since 0.16.2, when an entry (or its `duplicate_of` survivor) has no readable `texts` and both fields are non-empty, cited numbers are checked against `abstract`; numbers absent from `abstract` still get `source-text-missing`. |
 | `duplicate_of` | The key this entry duplicates. An entry with no `texts` is checked against the texts of the survivor at the end of its chain; findings then name it in `data.survivors`. |
 | `source.path` | The file the entry was built from, such as its paper note, relative to the project root. See [Paper notes](#paper-notes). |
 
@@ -263,7 +264,7 @@ The table is `TSCharacters.txt` of [OpenCC](https://github.com/BYVoid/OpenCC) (A
 
 A number in a sentence that cites a reference with text must occur in that text. Matching uses canonical values:
 
-- `1,234` = `1234`, `.5` = `0.5` and `12.30` = `12.3`;
+- `1,234` = `1{,}234` = `1234`, `.5` = `0.5` and `12.30` = `12.3` (since 0.16.2, LaTeX `{,}` thousands groups of three digits join just like `,`, while non-thousands like `1{,}2` stay separate);
 - `12.3 %` matches `12.3%`;
 - `1.2k`, `3M` and `4bn` also match their scaled values. A scale may follow after one space (`26.6 M`, `4.57 bn`) and may be a word: `thousand`, `million`, `billion`, `trillion` (any case) or `mn`. This holds in documents and in source texts, so a source's `8.65 million` matches 8,650,000. A single letter after a space (`k`, `K`, `M`, `B`) is a scale only after a decimal or a currency sign (`$`, `€`, `£`, `¥`), so `Panel 5 B` keeps the plain 5. In a range, a scale after the second number also applies to the first: `$0.38–2.01M` matches 380,000 and 2,010,000, and `1.2–3.4bn` scales both. A range here is two numbers joined by a dash with no space on either side; the first number must have no sign, unit or scale of its own. A currency sign before the range counts for the second number, so `$10–20 M` scales both, while `10–20 M` and `5 - 10M` leave the first number plain. Spelled numbers such as `two thousand` are not read, and neither are Chinese numerals such as `三百一十六`;
 - a negative number (`-2.1`, `(−2.1)`) needs a negative number in the source. An unsigned number ("fell by 2.1") matches either sign;
@@ -291,7 +292,7 @@ These are not checked:
 
 A date, locator or identifier hides a number only when it covers the whole number. Dates need a plausible year, month and day, so `9999.99` and `55.1-58.4` are checked. Dates, locators and index names never hide a percentage, a scaled number or a number with thousands separators, so "level 95%" and "rows 2,378" are checked. Index names and dates also never hide a decimal. So in "the Nikkei 225 fell 12.4%" the 12.4% is checked.
 
-A sentence whose cited references have no text gets one `source-text-missing` finding listing its numbers.
+A sentence whose cited references have no readable text gets one `source-text-missing` finding listing its unverifiable numbers. Since 0.16.2, when a cited reference (or its `duplicate_of` survivor) has no readable `texts` but has both a non-empty `abstract` and a non-empty `abstract_source` in the registry, cited numbers are checked against `abstract` (exact and near-match, with near-match findings reported as info with `data.match.abstract = true` and `data.match.abstract_source`). Numbers not found in `abstract` still emit `source-text-missing` (not `number-not-in-source`), quotations still require `texts`, and `depth-insufficient` checks remain unchanged.
 
 With `links_are_evidence` set in `[claimcheck.numbers]` (off by default), a number missing from the cited texts is reported at info, not warn, when the same sentence holds a link that is not a citation, such as a link to the project's own measurement of a cited dataset. Such a finding has `"linked": true` in its data. A link in another sentence of the paragraph or table row does not count, so it cannot hide a misquoted number elsewhere. A bare `[N]` is still read as a citation, not as a link.
 

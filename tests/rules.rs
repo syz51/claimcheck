@@ -2995,3 +2995,44 @@ fn abstract_fallback_follows_duplicate_of_survivor_and_preserves_depth() {
         "{f:#?}"
     );
 }
+
+#[test]
+fn depth_insufficient_exempts_finance_gains_compounds() {
+    let fx = Fixture::new(
+        &[abstract_ref(
+            "sialm",
+            Some("abstract"),
+            &[],
+            Some("Short sales can defer long-term capital gains and offset tax gains."),
+            Some("openalex"),
+        )],
+        &[],
+        "",
+    );
+
+    // Whitespace-separated finance/tax compound noun phrases do not trigger depth-insufficient.
+    for text in [
+        "Short positions interact with capital gains taxes [@sialm].\n",
+        "Managers defer TAX GAINS across fiscal years [@sialm].\n",
+        "Realized gains and unrealized gains face different rules [@sialm].\n",
+    ] {
+        let f = fx.check(text);
+        assert!(
+            !f.iter().any(|x| x.rule == Rule::DepthInsufficient),
+            "unexpected depth-insufficient for {text:?}: {f:#?}"
+        );
+    }
+
+    // Punctuation-separated non-compounds and true result-claim uses still trigger.
+    for text in [
+        "For capital, gains remain material [@sialm].\n",
+        "The strategy yields gains over baselines [@sialm].\n",
+    ] {
+        let f = fx.check(text);
+        assert_eq!(
+            rules(&f),
+            [(Rule::DepthInsufficient, Severity::Error)],
+            "expected depth-insufficient for {text:?}: {f:#?}"
+        );
+    }
+}

@@ -431,8 +431,42 @@ pub fn has_modal(text: &str) -> bool {
     words_at(text).any(|(at, w)| is_modal(text, at, w))
 }
 
-/// Matches of `re` in `text` that are not within three words after a modal
-/// nor hyphenated to another word.
+/// Finance/tax modifiers that turn a following whitespace-separated "gains"
+/// (or configured "gain") into a compound noun phrase ("capital gains",
+/// "tax gains", "realized gains", "unrealized gains") rather than a
+/// comparative result claim.
+const GAINS_COMPOUND_PREFIXES: &[&str] = &["capital", "tax", "realized", "unrealized"];
+
+fn is_finance_gains_compound(re: &Regex, text: &str, m: regex::Match<'_>) -> bool {
+    let Some(kw) = re
+        .captures_at(text, m.start())
+        .and_then(|c| c.iter().skip(1).flatten().next())
+    else {
+        return false;
+    };
+    let kw_str = kw.as_str();
+    if !kw_str.eq_ignore_ascii_case("gains") && !kw_str.eq_ignore_ascii_case("gain") {
+        return false;
+    }
+    let before = &text[..kw.start()];
+    if !before.chars().next_back().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let trimmed = before.trim_end();
+    let Some((at, prev_word)) = words_at(trimmed).next_back() else {
+        return false;
+    };
+    if at + prev_word.len() != trimmed.len() {
+        return false;
+    }
+    GAINS_COMPOUND_PREFIXES
+        .iter()
+        .any(|p| prev_word.eq_ignore_ascii_case(p))
+}
+
+/// Matches of `re` in `text` that are not within three words after a modal,
+/// not hyphenated to another word, and not an exempted finance/tax "gains"
+/// compound noun phrase.
 pub fn asserted_matches<'t>(re: &Regex, text: &'t str) -> Vec<regex::Match<'t>> {
     let hyphen = |c: char| matches!(c, '-' | '\u{2010}' | '\u{2011}');
     re.find_iter(text)
@@ -451,6 +485,7 @@ pub fn asserted_matches<'t>(re: &Regex, text: &'t str) -> Vec<regex::Match<'t>> 
                     .is_some_and(char::is_alphanumeric);
             !joined_before && !joined_after
         })
+        .filter(|m| !is_finance_gains_compound(re, text, *m))
         .filter(|m| {
             !words_at(&text[..m.start()])
                 .rev()
@@ -763,6 +798,42 @@ mod tests {
         assert!(asserted_matches(&re, "Outcome-trained agents exist.").is_empty());
         assert!(asserted_matches(&re, "It could be trained later.").is_empty());
         assert_eq!(asserted_matches(&re, "A fine-tuned model.").len(), 1);
+    }
+
+    #[test]
+    fn asserted_matches_skip_finance_gains_compounds() {
+        let re = phrase_regex(&["gains".into(), "gain".into()])
+            .unwrap()
+            .unwrap();
+        // Whitespace-separated finance/tax compound noun phrases are exempted (case-insensitive).
+        for phrase in [
+            "Lower capital gains taxes encourage trading.",
+            "Capital Gains are taxed asymmetrically.",
+            "Deferred TAX\tgains reduce turnover.",
+            "Realized gains offset short-term losses.",
+            "Unrealized GAINS are deferred until sale.",
+            "Short-term capital gain rates apply.",
+            "After-tax gains compound faster.",
+        ] {
+            assert!(
+                asserted_matches(&re, phrase).is_empty(),
+                "expected exemption for: {phrase}"
+            );
+        }
+        // Punctuation-separated pairs and true result-claim uses still trigger.
+        for phrase in [
+            "For capital, gains remain significant.",
+            "With tax; gains exceed benchmarks.",
+            "The method yields gains over baselines.",
+            "Gains exceed 5% across regimes.",
+            "The strategy produces a 3% gain.",
+        ] {
+            assert_eq!(
+                asserted_matches(&re, phrase).len(),
+                1,
+                "expected trigger for: {phrase}"
+            );
+        }
     }
 
     #[test]

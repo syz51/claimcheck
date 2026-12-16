@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
-use crate::config::{self, Config, LabelRequire, SeverityOverride, asserted_matches};
+use crate::config::{self, Config, LabelRequire, SeverityOverride, asserted_matches_mapped};
 use crate::doc::{self, Block, BlockKind, Doc, MARK, Unit};
 use crate::finding::{Evidence, Finding, Rule, Severity};
 use crate::matcher::{self, Approx};
@@ -1448,7 +1448,7 @@ impl<'a> Ctx<'a> {
         let claims = &self.p.cfg.claims;
         let mut kinds: Vec<ClaimKind> = Vec::new();
         for (name, re) in &claims.kinds {
-            let keywords: Vec<usize> = asserted_matches(re, &text)
+            let keywords: Vec<usize> = asserted_matches_mapped(re, &text, &map)
                 .iter()
                 .map(|m| map[m.start()])
                 .collect();
@@ -1626,14 +1626,15 @@ impl<'a> Ctx<'a> {
         nums: &[DocNumber],
         report: bool,
     ) -> bool {
-        let (text, _) = block.claim_text(u.start, u.end);
-        let comparative = self
-            .p
-            .cfg
-            .uncited
-            .comparative
-            .as_ref()
-            .and_then(|re| Some((re, asserted_matches(re, &text).into_iter().next()?)));
+        let (text, map) = block.claim_text(u.start, u.end);
+        let comparative = self.p.cfg.uncited.comparative.as_ref().and_then(|re| {
+            Some((
+                re,
+                asserted_matches_mapped(re, &text, &map)
+                    .into_iter()
+                    .next()?,
+            ))
+        });
         if nums.is_empty() && comparative.is_none() {
             return false;
         }

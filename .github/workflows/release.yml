@@ -54,12 +54,9 @@ jobs:
         run: |
           set -euo pipefail
           read -ra target_list <<< "$TARGETS"
-          target_args=()
-          for t in "${target_list[@]}"; do
-            target_args+=(--target "$t")
-          done
-          rustup toolchain install stable --profile minimal "${target_args[@]}"
+          rustup toolchain install stable --profile minimal
           rustup default stable
+          rustup target add "${target_list[@]}"
       # No build cache: a release is built from scratch, so nothing cached by another ref
       # can reach it.
       - name: Build, smoke test, and package

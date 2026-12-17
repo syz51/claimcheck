@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/syz51/claimcheck/security/advisories/new
+    about: Report it privately, not in an issue.
+  - name: Documentation and limits
+    url: https://github.com/syz51/claimcheck/blob/main/README.md
+    about: Rules, configuration, schemas, and intentional limits.

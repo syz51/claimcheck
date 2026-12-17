@@ -25,6 +25,16 @@ cargo install --path .
 
 It needs Rust 1.99 or later.
 
+## Quickstart (30-second runnable demo)
+
+Run `claimcheck` on the bundled [`examples/agent-postmortem/`](examples/agent-postmortem/) fixture (reproducing five real LLM citation/quote/number/depth failure modes against verbatim arXiv excerpts):
+
+```sh
+cargo run -- check --config examples/agent-postmortem/research.toml --summary
+```
+
+This exits with status `1` (3 errors, 2 warnings) showing side-by-side quote drift, missing numbers with nearby source values, abstract-only depth violations, reference-list mismatches, and unresolved citations.
+
 ## Usage
 
 ```sh
@@ -409,7 +419,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Tests use synthetic fixtures only.
+Tests use synthetic fixtures plus the bundled [`examples/agent-postmortem/`](examples/agent-postmortem/) regression fixture.
 
 ## Licence
 

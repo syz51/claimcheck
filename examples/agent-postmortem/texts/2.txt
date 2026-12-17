@@ -1,0 +1,1 @@
+We prove, assuming the Riemann Hypothesis, that the 2k-th moment of zeta(1/2 + it) on [T, 2T] is O_k(T (log T)^(k^2)) for any fixed k >= 0 and all large T. Whereas Soundararajan bounded log |zeta(1/2 + it)| by a single Dirichlet polynomial, we bound log |zeta(1/2 + it)| by a sum of many Dirichlet polynomials and investigate the joint behaviour of all of them.

@@ -3039,3 +3039,37 @@ fn depth_insufficient_exempts_finance_gains_compounds() {
         );
     }
 }
+
+#[test]
+fn agent_postmortem_example_catches_five_rules() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cfg = manifest_dir.join("examples/agent-postmortem/research.toml");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .arg("--summary")
+        .output()
+        .expect("run claimcheck on agent-postmortem example");
+    assert_eq!(out.status.code(), Some(1), "expected exit 1: {out:?}");
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    for expected in [
+        "warn[quote-not-found]",
+        "warn[number-not-in-source]",
+        "1.29735",
+        "error[depth-insufficient]",
+        "error[citation-unresolved]",
+        "error[reference-list-mismatch]",
+        "total                         3      2      0",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected:?} in stdout:\n{stdout}"
+        );
+    }
+    for unexpected in ["source-text-changed]", "uncited-claim]"] {
+        assert!(
+            !stdout.contains(unexpected),
+            "unexpected {unexpected:?} in stdout:\n{stdout}"
+        );
+    }
+}

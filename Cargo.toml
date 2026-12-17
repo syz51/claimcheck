@@ -2,9 +2,11 @@
 name = "claimcheck"
 version = "0.16.3"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 description = "Check that a research document's quotes, numbers and citations are supported by the sources it cites"
+homepage = "https://github.com/syz51/claimcheck"
+repository = "https://github.com/syz51/claimcheck"
 readme = "README.md"
 keywords = ["research", "citations", "verification", "markdown"]
 categories = ["command-line-utilities", "text-processing"]

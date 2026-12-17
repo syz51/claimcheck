@@ -19,21 +19,43 @@ notes.md:7: error[citation-unresolved] citation key 9 is not in the registry
 
 ## Install
 
+Download a prebuilt binary (Linux `x86_64`/`aarch64`, macOS Apple Silicon/Intel) and verify `SHA256SUMS` from [GitHub Releases](https://github.com/syz51/claimcheck/releases), or install from source with Rust 1.88 or later:
+
+```sh
+cargo install --git https://github.com/syz51/claimcheck
+```
+
+From a local clone:
+
 ```sh
 cargo install --path .
 ```
 
-It needs Rust 1.99 or later.
+> **Note:** The `claimcheck` crate on `crates.io` is an unrelated project. Do not run `cargo install claimcheck`.
 
-## Quickstart (30-second runnable demo)
+## Quickstart
 
 Run `claimcheck` on the bundled [`examples/agent-postmortem/`](examples/agent-postmortem/) fixture (reproducing five real LLM citation/quote/number/depth failure modes against verbatim arXiv excerpts):
 
 ```sh
-cargo run --quiet -- check --config examples/agent-postmortem/research.toml
+cargo run -- check --config examples/agent-postmortem/research.toml
 ```
 
-This exits with status `1` (5 errors, 0 warnings) showing side-by-side quote drift, missing numbers with nearby source values, abstract-only depth violations, reference-list mismatches, and unresolved citations.
+This exits with status `1` (`5` errors, `0` warnings) showing side-by-side quote drift, missing numbers with nearby source values, abstract-only depth violations, reference-list mismatches, and unresolved citations. By default `quote-not-found` and `number-not-in-source` are warnings (as in the example above); the post-mortem fixture elevates them to `error` via `[claimcheck.severity]` so CI fails red.
+
+## Running in CI
+
+```yaml
+- name: Check citations and quotes
+  run: |
+    version="0.16.3"
+    archive="claimcheck-${version}-x86_64-unknown-linux-gnu.tar.gz"
+    curl -fsSLO "https://github.com/syz51/claimcheck/releases/download/v${version}/${archive}"
+    curl -fsSLO "https://github.com/syz51/claimcheck/releases/download/v${version}/SHA256SUMS"
+    sha256sum --check --ignore-missing SHA256SUMS
+    tar -xzf "${archive}"
+    "./claimcheck-${version}-x86_64-unknown-linux-gnu/claimcheck" check --config research.toml --summary
+```
 
 ## Usage
 
@@ -69,7 +91,7 @@ Documents are checked in parallel. Source texts are read, hashed and indexed onc
 
 ### Reference registry: `rf.reference/1`
 
-The registry is a JSON Lines file with one reference per line, as written by `papers`. `claimcheck` reads these fields and ignores unknown ones:
+The registry is a JSON Lines file with one reference per line, using the [`rf.reference/1`](https://github.com/syz51/research-factory/blob/main/docs/interfaces.md) schema written by [`papers`](https://github.com/syz51/papers) (part of [`research-factory`](https://github.com/syz51/research-factory)). `claimcheck` reads these fields and ignores unknown ones:
 
 | Field | Use |
 | --- | --- |

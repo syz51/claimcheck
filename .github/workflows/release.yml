@@ -32,54 +32,67 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
+          - label: linux-x86_64
+            targets: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
-          - target: aarch64-unknown-linux-gnu
+          - label: linux-aarch64
+            targets: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-          - target: aarch64-apple-darwin
-            os: macos-15
-          # Cross-compiled on Apple silicon; the smoke test runs under Rosetta.
-          - target: x86_64-apple-darwin
+          # Build both Apple Silicon and Intel archives on one macos-15 runner (Intel smoke test runs under Rosetta)
+          # to halve hosted macOS arm64 runner queue demand.
+          - label: macos
+            targets: aarch64-apple-darwin x86_64-apple-darwin
             os: macos-15
     env:
-      TARGET: ${{ matrix.target }}
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target "$TARGET"
-          rustup default stable
-      # No build cache: a release is built from scratch, so nothing cached by another ref
-      # can reach it.
-      - name: Build claimcheck
-        run: cargo build --release --locked --bin claimcheck --target "$TARGET"
-      - name: Smoke test and package
         shell: bash
         run: |
           set -euo pipefail
-          bin="target/$TARGET/release/claimcheck"
-          version="$("$bin" --version | awk '{print $2}')"
-          if [[ "$PUBLISH" == true && "v$version" != "$GITHUB_REF_NAME" ]]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match crate version $version"
-            exit 1
-          fi
-          set +e
-          "$bin" check --config examples/agent-postmortem/research.toml > /dev/null
-          rc=$?
-          set -e
-          if [[ "$rc" -ne 1 ]]; then
-            echo "::error::expected exit code 1 on examples/agent-postmortem/research.toml, got $rc"
-            exit 1
-          fi
-          name="claimcheck-$version-$TARGET"
-          mkdir -p "staging/$name" out
-          cp "$bin" LICENSE-APACHE LICENSE-MIT README.md "staging/$name/"
-          COPYFILE_DISABLE=1 tar -czf "out/$name.tar.gz" -C staging "$name"
+          read -ra target_list <<< "$TARGETS"
+          target_args=()
+          for t in "${target_list[@]}"; do
+            target_args+=(--target "$t")
+          done
+          rustup toolchain install stable --profile minimal "${target_args[@]}"
+          rustup default stable
+      # No build cache: a release is built from scratch, so nothing cached by another ref
+      # can reach it.
+      - name: Build, smoke test, and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          read -ra target_list <<< "$TARGETS"
+          for target in "${target_list[@]}"; do
+            cargo build --release --locked --bin claimcheck --target "$target"
+            bin="target/$target/release/claimcheck"
+            version="$("$bin" --version | awk '{print $2}')"
+            if [[ "$PUBLISH" == true && "v$version" != "$GITHUB_REF_NAME" ]]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match crate version $version"
+              exit 1
+            fi
+            set +e
+            "$bin" check --config examples/agent-postmortem/research.toml > /dev/null
+            rc=$?
+            set -e
+            if [[ "$rc" -ne 1 ]]; then
+              echo "::error::expected exit code 1 on examples/agent-postmortem/research.toml ($target), got $rc"
+              exit 1
+            fi
+            name="claimcheck-$version-$target"
+            rm -rf "staging/$name"
+            mkdir -p "staging/$name"
+            cp "$bin" LICENSE-APACHE LICENSE-MIT README.md "staging/$name/"
+            COPYFILE_DISABLE=1 tar -czf "out/$name.tar.gz" -C staging "$name"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: claimcheck-${{ matrix.target }}
+          name: claimcheck-${{ matrix.label }}
           path: out/*.tar.gz
           if-no-files-found: error
 

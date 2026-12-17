@@ -41,7 +41,7 @@ Run `claimcheck` on the bundled [`examples/agent-postmortem/`](examples/agent-po
 cargo run -- check --config examples/agent-postmortem/research.toml
 ```
 
-This exits with status `1` (`5` errors, `0` warnings) showing side-by-side quote drift, missing numbers with nearby source values, abstract-only depth violations, reference-list mismatches, and unresolved citations. By default `quote-not-found` and `number-not-in-source` are warnings (as in the example above); the post-mortem fixture elevates them to `error` via `[claimcheck.severity]` so CI fails red.
+This exits with status `1` (`5` errors, `0` warnings) showing side-by-side quote drift, missing numbers with nearby source values, abstract-only depth violations, reference-list mismatches, and unresolved citations. By default, `number-not-in-source` and high-similarity quote near-misses (`similarity >= 0.8`) emit `warn`; the post-mortem fixture sets all five rules to `error` via `[claimcheck.severity]` so CI fails red.
 
 ## Running in CI
 
@@ -50,11 +50,11 @@ This exits with status `1` (`5` errors, `0` warnings) showing side-by-side quote
   run: |
     version="0.16.3"
     archive="claimcheck-${version}-x86_64-unknown-linux-gnu.tar.gz"
-    curl -fsSLO "https://github.com/syz51/claimcheck/releases/download/v${version}/${archive}"
-    curl -fsSLO "https://github.com/syz51/claimcheck/releases/download/v${version}/SHA256SUMS"
-    sha256sum --check --ignore-missing SHA256SUMS
-    tar -xzf "${archive}"
-    "./claimcheck-${version}-x86_64-unknown-linux-gnu/claimcheck" check --config research.toml --summary
+    mkdir -p "$RUNNER_TEMP/claimcheck"
+    curl -fsSL -o "$RUNNER_TEMP/claimcheck/${archive}" "https://github.com/syz51/claimcheck/releases/download/v${version}/${archive}"
+    curl -fsSL -o "$RUNNER_TEMP/claimcheck/SHA256SUMS" "https://github.com/syz51/claimcheck/releases/download/v${version}/SHA256SUMS"
+    (cd "$RUNNER_TEMP/claimcheck" && sha256sum --check --ignore-missing SHA256SUMS && tar -xzf "${archive}")
+    "$RUNNER_TEMP/claimcheck/claimcheck-${version}-x86_64-unknown-linux-gnu/claimcheck" check --config research.toml --summary
 ```
 
 ## Usage

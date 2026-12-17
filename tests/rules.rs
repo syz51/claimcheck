@@ -3053,13 +3053,13 @@ fn agent_postmortem_example_catches_five_rules() {
     assert_eq!(out.status.code(), Some(1), "expected exit 1: {out:?}");
     let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
     for expected in [
-        "warn[quote-not-found]",
-        "warn[number-not-in-source]",
+        "error[quote-not-found]",
+        "error[number-not-in-source]",
         "1.29735",
         "error[depth-insufficient]",
         "error[citation-unresolved]",
         "error[reference-list-mismatch]",
-        "total                         3      2      0",
+        "total                         5      0      0",
     ] {
         assert!(
             stdout.contains(expected),

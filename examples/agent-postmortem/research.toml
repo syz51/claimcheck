@@ -1,3 +1,10 @@
 [claimcheck]
 registry = "references.jsonl"
 paths = ["notes.md"]
+
+[claimcheck.numbers]
+nearest = 2
+
+[claimcheck.severity]
+quote-not-found = "error"
+number-not-in-source = "error"

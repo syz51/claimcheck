@@ -13,7 +13,7 @@ Minimal runnable example reproducing five deterministic failure modes caught in 
 From the repository root:
 
 ```sh
-cargo run -- check --config examples/agent-postmortem/research.toml --summary
+cargo run --quiet -- check --config examples/agent-postmortem/research.toml
 ```
 
-Exits with status `1` (3 errors, 2 warnings).
+Exits with status `1` (5 errors, 0 warnings under strict severity config).

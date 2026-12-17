@@ -1,0 +1,28 @@
+name: Feature request
+description: Propose a new rule, input format, or CLI improvement.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [README.md](https://github.com/syz51/claimcheck/blob/main/README.md#limits)
+        first: `claimcheck` intentionally stays deterministic, offline, and free of LLM calls.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What verification or workflow gap gets in your way today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: The change you would like, including any rule, config key, or CLI flag.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Other approaches or workarounds you considered.

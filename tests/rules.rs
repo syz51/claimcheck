@@ -2809,11 +2809,11 @@ fn abstract_fallback_verifies_numbers_when_texts_missing() {
     );
     assert_eq!(rounded.data["match"]["kind"], "rounded");
     assert_eq!(rounded.data["match"]["value"], "8.016");
-    assert_eq!(rounded.data["match"]["path"], "registry");
+    assert_eq!(rounded.data["match"]["path"], "references.jsonl");
     assert_eq!(rounded.data["match"]["line"], 1);
     assert_eq!(rounded.data["match"]["abstract"], true);
     assert_eq!(rounded.data["match"]["abstract_source"], "openalex");
-    assert_eq!(rounded.evidence[0].path, "registry");
+    assert_eq!(rounded.evidence[0].path, "references.jsonl");
 
     // Numbers missing from the abstract still emit source-text-missing (not number-not-in-source).
     let f = fx.check("Post-publication decay is 58% and volatility is 33.3% [1].\n");
@@ -3054,11 +3054,14 @@ fn agent_postmortem_example_catches_five_rules() {
     let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
     for expected in [
         "error[quote-not-found]",
+        "…Hypothesis that assumes",
         "error[number-not-in-source]",
         "1.29735",
         "error[depth-insufficient]",
+        "(claim kind 'method' requires depth >= method)",
         "error[citation-unresolved]",
         "error[reference-list-mismatch]",
+        "--> references.jsonl:1",
         "total                         5      0      0",
     ] {
         assert!(
@@ -3066,10 +3069,334 @@ fn agent_postmortem_example_catches_five_rules() {
             "missing {expected:?} in stdout:\n{stdout}"
         );
     }
-    for unexpected in ["source-text-changed]", "uncited-claim]"] {
+    for unexpected in [
+        "source-text-changed]",
+        "uncited-claim]",
+        "ve Hypothesis",
+        "--> registry",
+        "(method needs method)",
+        "\x1b[",
+    ] {
         assert!(
             !stdout.contains(unexpected),
             "unexpected {unexpected:?} in stdout:\n{stdout}"
         );
     }
+}
+
+#[test]
+fn color_flag_and_no_color_control_quote_diff_highlighting() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cfg = manifest_dir.join("examples/agent-postmortem/research.toml");
+
+    let colored = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .args(["--color", "always"])
+        .output()
+        .expect("run claimcheck with --color always");
+    assert_eq!(colored.status.code(), Some(1));
+    let out_c = String::from_utf8(colored.stdout).expect("utf8 stdout");
+    assert!(
+        out_c.contains("\x1b[1;31mand assumes\x1b[0m"),
+        "expected red highlight on quote diff:\n{out_c}"
+    );
+    assert!(
+        out_c.contains("\x1b[1;32mbut does not assume\x1b[0m"),
+        "expected green highlight on match diff:\n{out_c}"
+    );
+
+    let plain = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .args(["--color", "never"])
+        .output()
+        .expect("run claimcheck with --color never");
+    assert_eq!(plain.status.code(), Some(1));
+    let out_p = String::from_utf8(plain.stdout).expect("utf8 stdout");
+    assert!(!out_p.contains("\x1b["), "unexpected ANSI codes:\n{out_p}");
+
+    let no_color_env = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .args(["check", "--config"])
+        .arg(&cfg)
+        .env("NO_COLOR", "1")
+        .output()
+        .expect("run claimcheck with NO_COLOR=1");
+    assert_eq!(no_color_env.status.code(), Some(1));
+    let out_env = String::from_utf8(no_color_env.stdout).expect("utf8 stdout");
+    assert!(
+        !out_env.contains("\x1b["),
+        "unexpected ANSI codes under NO_COLOR:\n{out_env}"
+    );
+}
+
+#[test]
+fn reference_list_mismatch_prints_custom_registry_path() {
+    let root = temp_project(&[
+        (
+            "meta/custom_refs.jsonl",
+            r#"{"schema":"rf.reference/1","key":"1","title":"Paper One","authors":["Ada Example"],"year":2025,"depth":"full","texts":[]}"#,
+        ),
+        (
+            "notes.md",
+            "See [1].\n\n## References\n\n[1] Example, A. Paper One. 2020.\n",
+        ),
+    ]);
+    let out = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args(["check", "--registry", "meta/custom_refs.jsonl", "notes.md"])
+        .output()
+        .expect("run claimcheck with custom registry");
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+    assert!(
+        stdout.contains("--> meta/custom_refs.jsonl:1"),
+        "expected actual registry path in stdout:\n{stdout}"
+    );
+}
+
+#[test]
+fn init_scaffolds_from_bibtex_and_sources_and_checks_end_to_end() {
+    let root = temp_project(&[
+        (
+            "refs.bib",
+            r#"
+@article{baluyot2025,
+  title = {The {Alternative} Hypothesis for Zeros},
+  author = {Baluyot, Siegfred Alan C. and Goldston, Daniel Alan},
+  year = 2025,
+}
+@article{harper2013,
+  title = {Sharp conditional bounds},
+  author = {Harper, Adam J.},
+  year = 2013,
+  abstract = {We establish a bound of 42.5 percent on moments.},
+}
+"#,
+        ),
+        (
+            "texts/baluyot2025.txt",
+            "The Alternative Hypothesis assumes that consecutive zeros are spaced at multiples of half of the average spacing, reaching 1.29735.\n",
+        ),
+        (
+            "texts/standalone_note.txt",
+            "Standalone experiment achieved 98.4% recall on the benchmark.\n",
+        ),
+        ("texts/raw_paper.pdf", "%PDF-1.7 fake binary"),
+        (
+            "notes.md",
+            concat!(
+                "Baluyot et al. state \"consecutive zeros are spaced at multiples of half of the average spacing\" and report 1.29735 [@baluyot2025].\n",
+                "Harper reports a bound of 42.5% [@harper2013].\n",
+                "Our standalone source reports 98.4% recall [@standalone_note].\n",
+            ),
+        ),
+    ]);
+
+    let init = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args(["init", "--bib", "refs.bib", "--sources", "texts"])
+        .output()
+        .expect("run claimcheck init");
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "init failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init.stdout),
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let init_stdout = String::from_utf8(init.stdout).expect("utf8");
+    let init_stderr = String::from_utf8(init.stderr).expect("utf8");
+    assert!(init_stdout.contains("wrote research.toml"), "{init_stdout}");
+    assert!(
+        init_stdout.contains("3 references: 2 from BibTeX, 1 source-only, 2 text file(s) hashed"),
+        "{init_stdout}"
+    );
+    assert!(
+        init_stderr.contains("skipped 1 PDF file(s)"),
+        "expected PDF hint on stderr:\n{init_stderr}"
+    );
+
+    // Generated research.toml excludes `texts` automatically so source snapshots aren't checked as notes.
+    let toml_text = std::fs::read_to_string(root.join("research.toml")).unwrap();
+    assert!(toml_text.contains("exclude = [\"texts\"]"), "{toml_text}");
+
+    // Generated references.jsonl parses cleanly and passes `claimcheck check` with 0 findings.
+    let reg = Registry::load(&root.join("references.jsonl"), "references.jsonl").unwrap();
+    assert_eq!(reg.refs.len(), 3);
+    assert_eq!(
+        reg.get("baluyot2025").unwrap().depth,
+        Some(claimcheck::registry::Depth::Full)
+    );
+    assert_eq!(reg.get("baluyot2025").unwrap().texts.len(), 1);
+    assert!(reg.get("baluyot2025").unwrap().texts[0].sha256.is_some());
+    assert_eq!(
+        reg.get("harper2013").unwrap().depth,
+        Some(claimcheck::registry::Depth::Abstract)
+    );
+    assert_eq!(
+        reg.get("harper2013").unwrap().abstract_source.as_deref(),
+        Some("bibtex")
+    );
+    assert_eq!(
+        reg.get("standalone_note").unwrap().depth,
+        Some(claimcheck::registry::Depth::Full)
+    );
+
+    let check = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args(["check"])
+        .output()
+        .expect("run claimcheck check after init");
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "expected clean check:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let check_stdout = String::from_utf8(check.stdout).expect("utf8");
+    assert!(
+        !check_stdout.contains("error[") && !check_stdout.contains("warn["),
+        "expected zero errors/warnings:\n{check_stdout}"
+    );
+    assert!(
+        !check_stdout.contains("number-not-in-source")
+            && !check_stdout.contains("quote-not-found")
+            && !check_stdout.contains("source-text-missing"),
+        "expected verified quote/number/abstract checks:\n{check_stdout}"
+    );
+    assert!(
+        check_stdout.contains("info[depth-insufficient]")
+            && check_stdout.contains("(claim kind 'result' requires depth >= method)"),
+        "expected info depth hint on abstract-only numeric citation:\n{check_stdout}"
+    );
+
+    // Re-running init without --force refuses to overwrite research.toml.
+    let refuse = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args(["init", "--bib", "refs.bib"])
+        .output()
+        .expect("run claimcheck init without force");
+    assert_eq!(refuse.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&refuse.stderr).contains("already exists"),
+        "{}",
+        String::from_utf8_lossy(&refuse.stderr)
+    );
+
+    // --update-registry refreshes references.jsonl without touching custom research.toml settings.
+    std::fs::write(
+        root.join("research.toml"),
+        format!("{toml_text}\n[claimcheck.numbers]\nnearest = 5\n"),
+    )
+    .unwrap();
+    let update = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args([
+            "init",
+            "--bib",
+            "refs.bib",
+            "--sources",
+            "texts",
+            "--update-registry",
+        ])
+        .output()
+        .expect("run claimcheck init --update-registry");
+    assert_eq!(update.status.code(), Some(0));
+    let kept_toml = std::fs::read_to_string(root.join("research.toml")).unwrap();
+    assert!(kept_toml.contains("nearest = 5"), "{kept_toml}");
+
+    // --force and --update-registry are mutually exclusive.
+    let conflict = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args(["init", "--force", "--update-registry"])
+        .output()
+        .expect("run claimcheck init with conflicting flags");
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[test]
+fn init_subdir_matching_ignores_prior_source_only_stems_and_excludes_symlinked_sources() {
+    let external = temp_project(&[
+        ("extra/main.txt", "Unrelated note with 999.\n"),
+        ("smith2025/main.txt", "Smith reaches 87.5% accuracy.\n"),
+        ("smith2025/raw_dump.md", "Uncited claim outperforms 999.\n"),
+    ]);
+    let root = temp_project(&[
+        (
+            "refs.bib",
+            "@article{smith2025, title={Smith Study}, author={Smith, Ada}, year=2025}\n",
+        ),
+        ("notes.md", "Smith reaches 87.5% accuracy [@smith2025].\n"),
+    ]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&external, root.join("texts")).unwrap();
+    #[cfg(not(unix))]
+    {
+        for (rel, content) in [
+            ("texts/extra/main.txt", "Unrelated note with 999.\n"),
+            (
+                "texts/smith2025/main.txt",
+                "Smith reaches 87.5% accuracy.\n",
+            ),
+            (
+                "texts/smith2025/raw_dump.md",
+                "Uncited claim outperforms 999.\n",
+            ),
+        ] {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, content).unwrap();
+        }
+    }
+
+    let init = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args(["init", "--bib", "refs.bib", "--sources", "texts"])
+        .output()
+        .expect("run claimcheck init with subdir + symlink");
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let reg = Registry::load(&root.join("references.jsonl"), "references.jsonl").unwrap();
+    let smith = reg.get("smith2025").expect("smith2025 entry");
+    assert_eq!(smith.depth, Some(claimcheck::registry::Depth::Full));
+    assert!(
+        smith
+            .texts
+            .iter()
+            .any(|t| t.path.ends_with("smith2025/main.txt")),
+        "expected smith2025/main.txt attached to smith2025, got: {:?}",
+        smith.texts
+    );
+    let main_entry = reg.get("main").expect("source-only main entry");
+    assert_eq!(main_entry.texts.len(), 1);
+    assert!(main_entry.texts[0].path.ends_with("extra/main.txt"));
+
+    // Symlinked `texts` must be excluded so `raw_dump.md` is not scanned as a research note.
+    let toml_text = std::fs::read_to_string(root.join("research.toml")).unwrap();
+    assert!(toml_text.contains("exclude = [\"texts\"]"), "{toml_text}");
+
+    let check = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args(["check"])
+        .output()
+        .expect("run claimcheck check");
+    assert_eq!(
+        check.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(
+        check.stdout.is_empty(),
+        "expected raw_dump.md to be excluded:\n{}",
+        String::from_utf8_lossy(&check.stdout)
+    );
 }

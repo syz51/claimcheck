@@ -2,6 +2,14 @@
 
 Notable changes to `claimcheck`, in reverse chronological order.
 
+## 0.17.0 — 2026-12-18
+
+- Add `claimcheck init` (`--bib`, `--sources`, `--path`, `--depth`, `--config`, `--registry`, `--force`, `--update-registry`) to scaffold `research.toml` and an `rf.reference/1` `references.jsonl` (with SHA-256 text hashes, BibTeX metadata/abstracts, and source-directory auto-exclusion) without hand-authoring JSONL.
+- Break `quote-not-found` source excerpts on word boundaries (`…Hypothesis…` instead of mid-word fragments) and add token-level ANSI diff highlighting (`--color auto|always|never`, honoring `NO_COLOR` and TTY detection) between `quote:` and `match:`.
+- Report the actual registry display path (`--> references.jsonl:1` instead of `--> registry (line 1)`) in `reference-list-mismatch` and abstract-fallback evidence.
+- Replace tautological `(method needs method)` phrasing in `depth-insufficient` with `(claim kind '<kind>' requires depth >= <depth>)`.
+- Add `[package.metadata.binstall]` to `Cargo.toml` for zero-compile GitHub Release installs via `cargo binstall --strategies crate-meta-data --git https://github.com/syz51/claimcheck claimcheck`.
+
 ## 0.16.3 — 2026-12-18
 
 - Exempt whitespace-separated finance/tax compound noun phrases (`capital`, `tax`, `realized`, or `unrealized` directly before `gains`, or configured singular `gain`) from `depth-insufficient` unless separated by punctuation, a citation, or a link.

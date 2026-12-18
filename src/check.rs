@@ -1279,9 +1279,9 @@ impl<'a> Ctx<'a> {
                     ),
                     NearSource::Abstract(e) => (
                         "abstract",
-                        json!({"kind": how.as_str(), "reference": key, "path": "registry", "line": e.line, "value": value, "abstract": true, "abstract_source": e.source}),
+                        json!({"kind": how.as_str(), "reference": key, "path": self.p.registry.display, "line": e.line, "value": value, "abstract": true, "abstract_source": e.source}),
                         vec![Evidence {
-                            path: "registry".into(),
+                            path: self.p.registry.display.clone(),
                             locator: format!(
                                 "line {}, abstract from {}: {value}",
                                 e.line, e.source
@@ -1588,7 +1588,7 @@ impl<'a> Ctx<'a> {
             }
             let needs: Vec<String> = short
                 .iter()
-                .map(|(k, d)| format!("{k} needs {d}"))
+                .map(|(k, d)| format!("claim kind '{k}' requires depth >= {d}"))
                 .collect();
             data.insert(
                 "required".into(),
@@ -1884,7 +1884,7 @@ impl<'a> Ctx<'a> {
             json!({"title": r.title, "year": r.year, "first_author": r.authors.first()}),
         );
         let evidence = vec![Evidence {
-            path: "registry".into(),
+            path: self.p.registry.display.clone(),
             locator: format!("line {}", r.line),
         }];
         self.emit(

@@ -1,6 +1,6 @@
 [package]
 name = "claimcheck"
-version = "0.16.3"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -20,6 +20,12 @@ serde_json = "1.0.154"
 sha2 = "0.11.1"
 toml = "1.2.1"
 unicode-normalization = "0.1.26"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ version }-{ target }{ archive-suffix }"
+bin-dir = "{ name }-{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+disabled-strategies = ["quick-install"]
 
 [profile.release]
 codegen-units = 1

@@ -85,6 +85,8 @@ impl Reference {
 
 #[derive(Debug)]
 pub struct Registry {
+    /// Display path of the registry file (e.g., `references.jsonl`).
+    pub display: String,
     pub refs: Vec<Reference>,
     by_key: HashMap<String, usize>,
 }
@@ -191,7 +193,11 @@ impl Registry {
                 line: lineno,
             });
         }
-        Ok(Registry { refs, by_key })
+        Ok(Registry {
+            display: display.to_string(),
+            refs,
+            by_key,
+        })
     }
 
     pub fn load(path: &Path, display: &str) -> Result<Registry, Error> {

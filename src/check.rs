@@ -676,7 +676,7 @@ impl<'a> Ctx<'a> {
                     if let Some(r) = self.implied.filter(|_| !in_commentary) {
                         // The note's own entry cites the sentence. Its numbers
                         // are checked only against a readable text, and its
-                        // quotations and claim depth not at all: see README,
+                        // quotations and claim depth not at all: see docs/rules.md,
                         // "Paper notes".
                         measure(&mut self.stats.citing, block, u);
                         if !nums.is_empty() && !self.p.texts_of(r).is_empty() {

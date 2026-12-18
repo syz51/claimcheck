@@ -14,6 +14,7 @@ pub mod check;
 pub mod config;
 pub mod doc;
 pub mod finding;
+pub mod init;
 pub mod matcher;
 pub mod normalize;
 pub mod numbers;

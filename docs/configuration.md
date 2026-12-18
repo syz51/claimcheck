@@ -4,8 +4,12 @@
 
 ```sh
 claimcheck check [PATHS]... [--config research.toml] [--registry references.jsonl]
-                 [--format text|jsonl] [--summary] [--min-severity info|warn|error]
-                 [--measure]
+                 [--format text|jsonl] [--color auto|always|never]
+                 [--summary] [--min-severity info|warn|error] [--measure]
+claimcheck init  [--bib refs.bib] [--sources texts/] [--path PATH]...
+                 [--depth metadata|abstract|method|full|artifact|reproduced]
+                 [--config research.toml] [--registry references.jsonl]
+                 [--force | --update-registry]
 claimcheck rules
 ```
 
@@ -23,10 +27,12 @@ Documents are checked in parallel. Source texts are read, hashed, and indexed on
 | --- | --- |
 | `--config <PATH>` | Path to `research.toml` (overrides upward search from the working directory). |
 | `--registry <PATH>` | Reference registry JSONL path (overrides configuration). |
-| `--format text\|jsonl` | **Text output** (default) prints one finding per line as `file:line: severity[rule] message`. Indented lines give the source evidence, the quotation, and the closest match; excerpts are about 200 characters. **`--format jsonl`** prints one [`rf.finding/1`](schemas.md#output-rffinding1) record per line. |
+| `--format text\|jsonl` | **Text output** (default) prints one finding per line as `file:line: severity[rule] message`. Indented lines give source evidence (`--> path:line` for pure line locators, or `--> path (locator)`), the quotation, and the closest word-boundary match; excerpts are about 200 characters. **`--format jsonl`** prints one [`rf.finding/1`](schemas.md#output-rffinding1) record per line. |
+| `--color auto\|always\|never` | Controls ANSI bold red/green diff highlighting on differing word spans between `quote:` and `match:` in text output. `auto` (default) enables color only on interactive TTYs when `NO_COLOR` is unset and `TERM` is not `dumb`. |
 | `--summary` | Adds a table of counts by rule and severity, plus totals: files, citations resolved, quotations verbatim, and numbers found. It goes to stdout in text mode and to stderr with `--format jsonl`. |
 | `--min-severity info\|warn\|error` | Hides lower-severity findings. The exit code still counts every error. |
 | `--measure` | Prints two [`rf.measure/1`](schemas.md#denominator-rfmeasure1) lines, last on stdout, in both formats: the sentences that cite a reference (`citing-sentence`), then the sentences without a citation in paragraphs and list items outside blockquotes (`uncited-sentence`). Without it, the output is unchanged. |
+| `claimcheck init` | Scaffolds `research.toml` and `references.jsonl` from `--bib <FILE>` (BibTeX keys, titles, authors, years, and abstracts with `abstract_source: "bibtex"`) and/or `--sources <DIR>` (plain-text `.txt`, `.md`, `.markdown`, `.rst`, `.tex` snapshots matched by key stem or `<key>/` subdirectory, hashed with SHA-256). Auto-excludes `--sources` when it sits inside checked `--path`s, refuses to overwrite existing files without `--force`, and supports `--update-registry` to refresh `references.jsonl` while keeping `research.toml` untouched. |
 | `claimcheck rules` | Lists every rule with its default severity and description. |
 
 ### Exit codes

@@ -215,7 +215,8 @@ impl IndexedText {
         (s, e.max(s))
     }
 
-    /// Original text around a byte range, widened to `max` characters.
+    /// Original text around a byte range, widened to `max` characters on word
+    /// boundaries.
     pub fn excerpt(&self, start: usize, end: usize, max: usize) -> String {
         let floor = |mut i: usize| {
             while !self.text.is_char_boundary(i) {
@@ -223,6 +224,7 @@ impl IndexedText {
             }
             i
         };
+        let is_word = |c: char| c.is_alphanumeric() && !normalize::is_cjk(c);
         let span = self.text[start..end].chars().count();
         let pad = max.saturating_sub(span) / 2;
         let mut s = start;
@@ -232,8 +234,58 @@ impl IndexedText {
             }
             s = floor(s - 1);
         }
-        let shown: String = self.text[s..].chars().take(max + 1).collect();
-        normalize::excerpt(&shown, max)
+        // Snap the leading edge off mid-word cuts when it lies before the match.
+        if s > 0 && s < start {
+            let prev = self.text[..s].chars().next_back();
+            let curr = self.text[s..].chars().next();
+            if prev.is_some_and(is_word) && curr.is_some_and(is_word) {
+                let mut next_s = s;
+                while next_s < start {
+                    let Some(c) = self.text[next_s..].chars().next() else {
+                        break;
+                    };
+                    if !is_word(c) {
+                        break;
+                    }
+                    next_s += c.len_utf8();
+                }
+                while next_s < start {
+                    let Some(c) = self.text[next_s..].chars().next() else {
+                        break;
+                    };
+                    if !c.is_whitespace() {
+                        break;
+                    }
+                    next_s += c.len_utf8();
+                }
+                if next_s <= start {
+                    s = next_s;
+                }
+            }
+        }
+        let trimmed_left = s > 0 && self.text[..s].chars().any(|c| !c.is_whitespace());
+        if max == 0 {
+            return String::new();
+        }
+        if trimmed_left && max == 1 {
+            return "…".to_string();
+        }
+        let budget = if trimmed_left {
+            max.saturating_sub(1)
+        } else {
+            max
+        };
+        // Take enough raw characters to allow whitespace collapsing + word-boundary lookahead.
+        let shown: String = self.text[s..]
+            .chars()
+            .take(budget.saturating_add(64))
+            .collect();
+        let body = normalize::excerpt_words(&shown, budget);
+        if trimmed_left {
+            format!("…{body}")
+        } else {
+            body
+        }
     }
 
     pub fn has_number(&self, value: &str) -> bool {
@@ -495,5 +547,26 @@ mod tests {
             t.nearby_numbers(&["premium".into()], 43.1, 300, 10).len(),
             1
         );
+    }
+
+    #[test]
+    fn excerpt_breaks_on_word_boundaries() {
+        let text = "The Alternative Hypothesis that assumes consecutive zeros are spaced cleanly. In this paper, we prove sharper unconditional estimates.";
+        let t = IndexedText::new(text.into());
+        let start = text.find("assumes").unwrap();
+        let end = text.find("cleanly.").unwrap() + "cleanly.".len();
+        let ex = t.excerpt(start, end, 90);
+        assert!(ex.starts_with("…Hypothesis"), "got: {ex:?}");
+        assert!(!ex.contains("ve Hypothesis"), "got: {ex:?}");
+        assert!(ex.ends_with('…'), "got: {ex:?}");
+        // Should not end mid-word like "uncond…"
+        let before_ellipsis = ex.trim_end_matches('…');
+        assert!(
+            !before_ellipsis.ends_with("uncond") && !before_ellipsis.ends_with("sharp"),
+            "cut mid-word: {ex:?}"
+        );
+        // Tiny max budgets never produce double ellipses.
+        assert_eq!(t.excerpt(start, end, 0), "");
+        assert_eq!(t.excerpt(start, end, 1), "…");
     }
 }

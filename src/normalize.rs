@@ -232,6 +232,46 @@ pub fn excerpt(text: &str, max: usize) -> String {
     out
 }
 
+/// Collapses whitespace and truncates to `max` characters, backing up to a
+/// word boundary when truncation would cut through a Latin/alphanumeric word.
+pub fn excerpt_words(text: &str, max: usize) -> String {
+    let mut collapsed = String::new();
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = !collapsed.is_empty();
+            continue;
+        }
+        if space {
+            collapsed.push(' ');
+            space = false;
+        }
+        collapsed.push(c);
+    }
+    let chars: Vec<(usize, char)> = collapsed.char_indices().collect();
+    if chars.len() <= max {
+        return collapsed;
+    }
+    if max == 0 {
+        return "…".to_string();
+    }
+    let mut cut = max;
+    let is_word = |c: char| c.is_alphanumeric() && !is_cjk(c);
+    // If cutting in the middle of a non-CJK word, back up to the preceding space
+    // within a bounded window so single huge tokens still truncate cleanly.
+    if cut < chars.len() && is_word(chars[cut - 1].1) && is_word(chars[cut].1) {
+        let floor = cut.saturating_sub(24);
+        if let Some(sp) = (floor..cut).rev().find(|&i| chars[i].1 == ' ')
+            && sp > 0
+        {
+            cut = sp;
+        }
+    }
+    let byte_end = chars[cut].0;
+    let trimmed = collapsed[..byte_end].trim_end();
+    format!("{trimmed}…")
+}
+
 /// The `rf.measure/1` key of a sentence: the first 8 bytes of the SHA-256 of
 /// its text in NFC, with whitespace collapsed and trimmed as in a finding's
 /// `sentence` but not truncated. `None` when no text remains.

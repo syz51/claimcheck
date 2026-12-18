@@ -1,0 +1,1400 @@
+//! Standalone project scaffolding (`claimcheck init`): builds `research.toml`
+//! and an `rf.reference/1` registry from a BibTeX file and/or a local source
+//! text directory.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::Error;
+use crate::registry::Depth;
+use crate::source::hex;
+
+/// Options for [`init_project`].
+#[derive(Clone, Debug)]
+pub struct InitOptions {
+    /// Directory containing `config_path` (all relative paths are computed from here).
+    pub root: PathBuf,
+    /// Path to write `research.toml`.
+    pub config_path: PathBuf,
+    /// Path to write `references.jsonl`.
+    pub registry_path: PathBuf,
+    /// Optional `.bib` file to import metadata and citation keys from.
+    pub bib: Option<PathBuf>,
+    /// Optional directory of plain-text source files (`.txt`, `.md`, `.markdown`, `.rst`, `.tex`).
+    pub sources: Option<PathBuf>,
+    /// Markdown files or directories for `[claimcheck] paths` (default: `["."]`).
+    pub paths: Vec<PathBuf>,
+    /// Default depth for entries with attached source texts (default: `Depth::Full`).
+    pub depth: Option<Depth>,
+    /// Overwrite existing `research.toml` and `references.jsonl`.
+    pub force: bool,
+    /// Write only `references.jsonl`, leaving `research.toml` untouched.
+    pub update_registry: bool,
+}
+
+/// Summary of what [`init_project`] created.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitReport {
+    pub config_written: bool,
+    pub config_path: PathBuf,
+    pub registry_path: PathBuf,
+    pub entries: usize,
+    pub from_bib: usize,
+    pub texts_attached: usize,
+    pub source_only: usize,
+    pub skipped_non_text: usize,
+    pub skipped_pdfs: usize,
+}
+
+/// A parsed BibTeX entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BibEntry {
+    pub entry_type: String,
+    pub key: String,
+    pub title: Option<String>,
+    pub authors: Vec<String>,
+    pub year: Option<i64>,
+    pub abstract_text: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct AttachedText {
+    rel_path: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug)]
+struct ScannedFile {
+    stem: String,
+    /// Immediate subdirectory name under `--sources`, if the file is nested.
+    subdir: Option<String>,
+    rel_path: String,
+    sha256: String,
+}
+
+/// Generates `references.jsonl` and (unless `opts.update_registry`) `research.toml`.
+pub fn init_project(opts: &InitOptions) -> Result<InitReport, Error> {
+    if !opts.update_registry && !opts.force && opts.config_path.exists() {
+        return Err(Error::new(format!(
+            "{} already exists (pass --force to overwrite, or --update-registry to regenerate only the registry)",
+            opts.config_path.display()
+        )));
+    }
+    if !opts.force && !opts.update_registry && opts.registry_path.exists() {
+        return Err(Error::new(format!(
+            "{} already exists (pass --force to overwrite, or --update-registry to regenerate it)",
+            opts.registry_path.display()
+        )));
+    }
+
+    let bib_entries = match &opts.bib {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                Error::new(format!("cannot read BibTeX file {}: {e}", path.display()))
+            })?;
+            parse_bibtex(&text, &path.display().to_string())?
+        }
+        None => Vec::new(),
+    };
+
+    let (scanned, skipped_non_text, skipped_pdfs) = match &opts.sources {
+        Some(dir) => scan_sources(dir, &opts.root)?,
+        None => (Vec::new(), 0, 0),
+    };
+
+    let from_bib = bib_entries.len();
+    let mut by_key: HashMap<String, usize> = HashMap::new();
+    let mut lower_to_key: HashMap<String, Option<String>> = HashMap::new();
+
+    struct Pending {
+        key: String,
+        entry_type: String,
+        title: Option<String>,
+        authors: Vec<String>,
+        year: Option<i64>,
+        abstract_text: Option<String>,
+        texts: Vec<AttachedText>,
+    }
+
+    let mut records: Vec<Pending> = Vec::new();
+    for entry in bib_entries {
+        let idx = records.len();
+        by_key.insert(entry.key.clone(), idx);
+        let lower = entry.key.to_ascii_lowercase();
+        lower_to_key
+            .entry(lower)
+            .and_modify(|slot| *slot = None)
+            .or_insert_with(|| Some(entry.key.clone()));
+        records.push(Pending {
+            key: entry.key,
+            entry_type: map_bib_type(&entry.entry_type).to_string(),
+            title: entry.title,
+            authors: entry.authors,
+            year: entry.year,
+            abstract_text: entry.abstract_text,
+            texts: Vec::new(),
+        });
+    }
+
+    let mut texts_attached = 0;
+    let mut source_only = 0;
+    let mut source_by_key: HashMap<String, usize> = HashMap::new();
+
+    fn match_bib_key(
+        candidate: &str,
+        bib_by_key: &HashMap<String, usize>,
+        lower_to_key: &HashMap<String, Option<String>>,
+    ) -> Option<usize> {
+        if let Some(&idx) = bib_by_key.get(candidate) {
+            return Some(idx);
+        }
+        let lower = candidate.to_ascii_lowercase();
+        lower_to_key
+            .get(&lower)
+            .and_then(|opt| opt.as_deref())
+            .and_then(|k| bib_by_key.get(k).copied())
+    }
+
+    for file in scanned {
+        let attached = AttachedText {
+            rel_path: file.rel_path,
+            sha256: file.sha256,
+        };
+        let target_idx = match_bib_key(&file.stem, &by_key, &lower_to_key).or_else(|| {
+            file.subdir
+                .as_deref()
+                .and_then(|s| match_bib_key(s, &by_key, &lower_to_key))
+        });
+        if let Some(idx) = target_idx {
+            records[idx].texts.push(attached);
+            texts_attached += 1;
+        } else {
+            let key = file.stem;
+            if let Some(&idx) = source_by_key.get(&key) {
+                records[idx].texts.push(attached);
+            } else {
+                let idx = records.len();
+                source_by_key.insert(key.clone(), idx);
+                records.push(Pending {
+                    key,
+                    entry_type: "paper".to_string(),
+                    title: None,
+                    authors: Vec::new(),
+                    year: None,
+                    abstract_text: None,
+                    texts: vec![attached],
+                });
+                source_only += 1;
+            }
+            texts_attached += 1;
+        }
+    }
+
+    let text_depth = opts.depth.unwrap_or(Depth::Full);
+    let mut jsonl = String::new();
+    for rec in &records {
+        let depth = if !rec.texts.is_empty() {
+            text_depth
+        } else if rec.abstract_text.is_some() {
+            Depth::Abstract
+        } else {
+            Depth::Metadata
+        };
+        let mut obj = Map::new();
+        obj.insert("schema".into(), json!("rf.reference/1"));
+        obj.insert("key".into(), json!(rec.key));
+        obj.insert("type".into(), json!(rec.entry_type));
+        if let Some(title) = &rec.title {
+            obj.insert("title".into(), json!(title));
+        }
+        if !rec.authors.is_empty() {
+            obj.insert("authors".into(), json!(rec.authors));
+        }
+        if let Some(year) = rec.year {
+            obj.insert("year".into(), json!(year));
+        }
+        obj.insert("depth".into(), json!(depth.as_str()));
+        let texts: Vec<Value> = rec
+            .texts
+            .iter()
+            .map(|t| json!({"path": t.rel_path, "sha256": t.sha256}))
+            .collect();
+        obj.insert("texts".into(), Value::Array(texts));
+        if let Some(abs) = &rec.abstract_text {
+            obj.insert("abstract".into(), json!(abs));
+            obj.insert("abstract_source".into(), json!("bibtex"));
+        }
+        let line = serde_json::to_string(&Value::Object(obj))
+            .map_err(|e| Error::new(format!("cannot serialize registry record: {e}")))?;
+        jsonl.push_str(&line);
+        jsonl.push('\n');
+    }
+
+    if let Some(parent) = opts.registry_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            Error::new(format!("cannot create directory {}: {e}", parent.display()))
+        })?;
+    }
+    std::fs::write(&opts.registry_path, &jsonl).map_err(|e| {
+        Error::new(format!(
+            "cannot write registry {}: {e}",
+            opts.registry_path.display()
+        ))
+    })?;
+
+    let mut config_written = false;
+    if !opts.update_registry {
+        let toml_text = render_config(opts);
+        if let Some(parent) = opts.config_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                Error::new(format!("cannot create directory {}: {e}", parent.display()))
+            })?;
+        }
+        std::fs::write(&opts.config_path, &toml_text).map_err(|e| {
+            Error::new(format!(
+                "cannot write config {}: {e}",
+                opts.config_path.display()
+            ))
+        })?;
+        config_written = true;
+    }
+
+    Ok(InitReport {
+        config_written,
+        config_path: opts.config_path.clone(),
+        registry_path: opts.registry_path.clone(),
+        entries: records.len(),
+        from_bib,
+        texts_attached,
+        source_only,
+        skipped_non_text,
+        skipped_pdfs,
+    })
+}
+
+fn render_config(opts: &InitOptions) -> String {
+    let reg_rel = relative_posix(&opts.root, &opts.registry_path);
+    let paths_rel: Vec<String> = if opts.paths.is_empty() {
+        vec![".".to_string()]
+    } else {
+        opts.paths
+            .iter()
+            .map(|p| relative_posix(&opts.root, p))
+            .collect()
+    };
+
+    let mut excludes: Vec<String> = Vec::new();
+    if let Some(src_dir) = &opts.sources {
+        let src_lex = lexical_clean(src_dir);
+        let root_lex = lexical_clean(&opts.root);
+        let src_resolved = crate::resolve(src_dir);
+        let root_resolved = crate::resolve(&opts.root);
+        let inside_lexical = if opts.paths.is_empty() {
+            src_lex.starts_with(&root_lex)
+        } else {
+            opts.paths
+                .iter()
+                .any(|p| src_lex.starts_with(lexical_clean(p)))
+        };
+        let inside_resolved = if opts.paths.is_empty() {
+            src_resolved.starts_with(&root_resolved)
+        } else {
+            opts.paths
+                .iter()
+                .any(|p| src_resolved.starts_with(crate::resolve(p)))
+        };
+        if inside_lexical {
+            let rel = path_to_posix(&diff_paths(&src_lex, &root_lex).unwrap_or(src_lex));
+            if rel != "." {
+                excludes.push(rel);
+            }
+        } else if inside_resolved {
+            let rel = relative_posix(&opts.root, src_dir);
+            if rel != "." {
+                excludes.push(rel);
+            }
+        }
+    }
+
+    let fmt_str = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let fmt_list = |items: &[String]| -> String {
+        let inner: Vec<String> = items.iter().map(|s| fmt_str(s)).collect();
+        format!("[{}]", inner.join(", "))
+    };
+
+    let mut out = String::new();
+    out.push_str("# Generated by `claimcheck init`.\n");
+    out.push_str("# Run `claimcheck check` to verify quotes, numbers, and citations.\n\n");
+    out.push_str("[claimcheck]\n");
+    out.push_str(&format!("registry = {}\n", fmt_str(&reg_rel)));
+    out.push_str(&format!("paths = {}\n", fmt_list(&paths_rel)));
+    if !excludes.is_empty() {
+        out.push_str(&format!("exclude = {}\n", fmt_list(&excludes)));
+    }
+    out
+}
+
+fn map_bib_type(ty: &str) -> &'static str {
+    match ty {
+        "book" | "inbook" | "incollection" => "book",
+        "phdthesis" | "mastersthesis" => "thesis",
+        "techreport" => "report",
+        "online" | "webpage" | "misc" => "web",
+        _ => "paper",
+    }
+}
+
+fn is_text_source(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "txt" | "md" | "markdown" | "rst" | "tex"
+        )
+    })
+}
+
+fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
+struct SourceWalker<'a> {
+    base: &'a Path,
+    root: &'a Path,
+    visited: HashSet<PathBuf>,
+    seen_files: HashSet<PathBuf>,
+    out: Vec<ScannedFile>,
+    skipped_non_text: usize,
+    skipped_pdfs: usize,
+}
+
+impl SourceWalker<'_> {
+    fn walk(&mut self, cur: &Path, real: PathBuf) -> Result<(), Error> {
+        if !self.visited.insert(real) {
+            return Ok(());
+        }
+        let entries = std::fs::read_dir(cur).map_err(|e| {
+            Error::new(format!(
+                "cannot read sources directory {}: {e}",
+                cur.display()
+            ))
+        })?;
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                Error::new(format!(
+                    "cannot read sources directory {}: {e}",
+                    cur.display()
+                ))
+            })?;
+            names.push(entry.file_name());
+        }
+        names.sort();
+        for name in names {
+            if name.to_str().is_some_and(|n| n.starts_with('.')) {
+                continue;
+            }
+            let path = cur.join(&name);
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
+            let resolved = path
+                .canonicalize()
+                .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
+            if meta.is_dir() {
+                self.walk(&path, resolved)?;
+            } else if is_text_source(&path) {
+                if !self.seen_files.insert(resolved) {
+                    continue;
+                }
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        Error::new(format!(
+                            "cannot derive reference key from {}",
+                            path.display()
+                        ))
+                    })?
+                    .to_string();
+                let subdir = path.strip_prefix(self.base).ok().and_then(|rel| {
+                    let mut comps = rel.components();
+                    let first = comps.next()?;
+                    // Only treat as a subdir key if there is at least one component after it.
+                    comps.next()?;
+                    match first {
+                        Component::Normal(s) => s.to_str().map(str::to_string),
+                        _ => None,
+                    }
+                });
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| Error::new(format!("cannot read {}: {e}", path.display())))?;
+                let sha256 = hex(&Sha256::digest(&bytes));
+                let rel_path = relative_posix(self.root, &path);
+                self.out.push(ScannedFile {
+                    stem,
+                    subdir,
+                    rel_path,
+                    sha256,
+                });
+            } else {
+                self.skipped_non_text += 1;
+                if is_pdf(&path) {
+                    self.skipped_pdfs += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scan_sources(dir: &Path, root: &Path) -> Result<(Vec<ScannedFile>, usize, usize), Error> {
+    let meta = std::fs::metadata(dir).map_err(|e| {
+        Error::new(format!(
+            "cannot read sources directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    if !meta.is_dir() {
+        return Err(Error::new(format!(
+            "sources path {} is not a directory",
+            dir.display()
+        )));
+    }
+    let resolved_dir = dir.canonicalize().map_err(|e| {
+        Error::new(format!(
+            "cannot read sources directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    let mut walker = SourceWalker {
+        base: dir,
+        root,
+        visited: HashSet::new(),
+        seen_files: HashSet::new(),
+        out: Vec::new(),
+        skipped_non_text: 0,
+        skipped_pdfs: 0,
+    };
+    walker.walk(dir, resolved_dir)?;
+    Ok((walker.out, walker.skipped_non_text, walker.skipped_pdfs))
+}
+
+/// Lexically resolves `.` and `..` without following symlinks.
+fn lexical_clean(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Computes a POSIX-separated path for `target` relative to `base`.
+fn relative_posix(base: &Path, target: &Path) -> String {
+    let base_r = crate::resolve(base);
+    let target_r = crate::resolve(target);
+    let rel = diff_paths(&target_r, &base_r).unwrap_or(target_r);
+    path_to_posix(&rel)
+}
+
+fn path_to_posix(rel: &Path) -> String {
+    let mut prefix: Option<String> = None;
+    let mut has_root = false;
+    let mut parts: Vec<String> = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => parts.push("..".to_string()),
+            Component::Normal(os) => parts.push(os.to_string_lossy().into_owned()),
+            Component::RootDir => has_root = true,
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    let body = parts.join("/");
+    match (prefix, has_root) {
+        (Some(p), true) => format!("{p}/{body}"),
+        (Some(p), false) if body.is_empty() => p,
+        (Some(p), false) => format!("{p}/{body}"),
+        (None, true) => format!("/{body}"),
+        (None, false) if body.is_empty() => ".".to_string(),
+        (None, false) => body,
+    }
+}
+
+fn diff_paths(path: &Path, base: &Path) -> Option<PathBuf> {
+    if path.is_absolute() != base.is_absolute() {
+        return None;
+    }
+    let mut ita = path.components();
+    let mut itb = base.components();
+    let mut comps = Vec::new();
+    loop {
+        match (ita.next(), itb.next()) {
+            (None, None) => break,
+            (Some(a), None) => {
+                comps.push(a);
+                comps.extend(ita);
+                break;
+            }
+            (None, Some(Component::RootDir | Component::Prefix(_))) => return None,
+            (None, _) => comps.push(Component::ParentDir),
+            (Some(a), Some(b)) if comps.is_empty() && a == b => {}
+            (Some(Component::Prefix(_) | Component::RootDir), Some(_))
+            | (Some(_), Some(Component::Prefix(_) | Component::RootDir)) => return None,
+            (Some(a), Some(Component::CurDir)) => comps.push(a),
+            (Some(_), Some(Component::ParentDir)) => return None,
+            (Some(a), Some(_)) => {
+                comps.push(Component::ParentDir);
+                for _ in itb {
+                    comps.push(Component::ParentDir);
+                }
+                comps.push(a);
+                comps.extend(ita);
+                break;
+            }
+        }
+    }
+    Some(comps.iter().collect())
+}
+
+// ---- BibTeX parser ---------------------------------------------------------
+
+/// Parses a BibTeX file into entries, resolving `@string` macros and cleaning
+/// common LaTeX escapes.
+pub fn parse_bibtex(input: &str, display: &str) -> Result<Vec<BibEntry>, Error> {
+    let mut p = BibParser::new(input, display);
+    p.parse()
+}
+
+struct BibParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    display: &'a str,
+    strings: BTreeMap<String, String>,
+}
+
+impl<'a> BibParser<'a> {
+    fn new(src: &'a str, display: &'a str) -> Self {
+        let mut strings = BTreeMap::new();
+        for (k, v) in [
+            ("jan", "January"),
+            ("feb", "February"),
+            ("mar", "March"),
+            ("apr", "April"),
+            ("may", "May"),
+            ("jun", "June"),
+            ("jul", "July"),
+            ("aug", "August"),
+            ("sep", "September"),
+            ("oct", "October"),
+            ("nov", "November"),
+            ("dec", "December"),
+        ] {
+            strings.insert(k.to_string(), v.to_string());
+        }
+        BibParser {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            display,
+            strings,
+        }
+    }
+
+    fn line_at(&self, pos: usize) -> usize {
+        self.src[..pos.min(self.src.len())]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count()
+            + 1
+    }
+
+    fn err(&self, pos: usize, msg: impl Into<String>) -> Error {
+        Error::new(format!(
+            "{}:{}: {}",
+            self.display,
+            self.line_at(pos),
+            msg.into()
+        ))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        while let Some(b) = self.peek() {
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else if b == b'%' {
+                while let Some(c) = self.peek() {
+                    self.pos += 1;
+                    if c == b'\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse(&mut self) -> Result<Vec<BibEntry>, Error> {
+        let mut entries = Vec::new();
+        let mut seen_keys: HashMap<String, usize> = HashMap::new();
+
+        loop {
+            self.skip_ws_and_comments();
+            let Some(b) = self.peek() else { break };
+            if b != b'@' {
+                self.pos += 1;
+                continue;
+            }
+            self.pos += 1;
+            let type_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let raw_type = &self.src[type_start..self.pos];
+            if raw_type.is_empty() {
+                continue;
+            }
+            let entry_type = raw_type.to_ascii_lowercase();
+            self.skip_ws_and_comments();
+            let close = match self.peek() {
+                Some(b'{') => {
+                    self.pos += 1;
+                    b'}'
+                }
+                Some(b'(') => {
+                    self.pos += 1;
+                    b')'
+                }
+                _ => {
+                    // Bare `@` inside prose or comments outside entries: skip.
+                    continue;
+                }
+            };
+
+            if entry_type == "comment" || entry_type == "preamble" {
+                self.skip_balanced(close, type_start)?;
+                continue;
+            }
+            if entry_type == "string" {
+                self.parse_string_macro(close, type_start)?;
+                continue;
+            }
+
+            let entry_pos = type_start;
+            self.skip_ws_and_comments();
+            let key_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b == b',' || b == close || b.is_ascii_whitespace() {
+                    break;
+                }
+                self.pos += 1;
+            }
+            let key = self.src[key_start..self.pos].trim().to_string();
+            if key.is_empty() {
+                return Err(self.err(key_start, "missing BibTeX citation key"));
+            }
+            if let Some(&first_line) = seen_keys.get(&key) {
+                return Err(self.err(
+                    key_start,
+                    format!("duplicate BibTeX key `{key}` (first on line {first_line})"),
+                ));
+            }
+            seen_keys.insert(key.clone(), self.line_at(key_start));
+
+            self.skip_ws_and_comments();
+            let mut fields: BTreeMap<String, String> = BTreeMap::new();
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+                self.parse_fields(close, entry_pos, &mut fields)?;
+            } else if self.peek() == Some(close) {
+                self.pos += 1;
+            } else {
+                return Err(self.err(
+                    self.pos,
+                    format!("expected `,` or `{}` after key `{key}`", close as char),
+                ));
+            }
+
+            let title = fields
+                .get("title")
+                .map(|v| clean_latex(v))
+                .filter(|s| !s.is_empty());
+            let authors = fields
+                .get("author")
+                .or_else(|| fields.get("editor"))
+                .map(|v| parse_authors(v))
+                .unwrap_or_default();
+            let year = fields
+                .get("year")
+                .and_then(|v| parse_year(v))
+                .or_else(|| fields.get("date").and_then(|v| parse_year(v)));
+            let abstract_text = fields
+                .get("abstract")
+                .map(|v| clean_latex(v))
+                .filter(|s| !s.is_empty());
+
+            entries.push(BibEntry {
+                entry_type,
+                key,
+                title,
+                authors,
+                year,
+                abstract_text,
+            });
+        }
+
+        Ok(entries)
+    }
+
+    fn skip_balanced(&mut self, close: u8, start: usize) -> Result<(), Error> {
+        let open = if close == b'}' { b'{' } else { b'(' };
+        let mut depth = 1usize;
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            if b == b'\\' && self.peek().is_some() {
+                self.pos += 1;
+            } else if b == open {
+                depth += 1;
+            } else if b == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(());
+                }
+            }
+        }
+        Err(self.err(start, "unterminated BibTeX block"))
+    }
+
+    fn parse_string_macro(&mut self, close: u8, start: usize) -> Result<(), Error> {
+        self.skip_ws_and_comments();
+        let name_start = self.pos;
+        while let Some(b) = self.peek() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let name = self.src[name_start..self.pos].to_ascii_lowercase();
+        self.skip_ws_and_comments();
+        if self.peek() != Some(b'=') {
+            return self.skip_balanced(close, start);
+        }
+        self.pos += 1;
+        let value = self.parse_value(close)?;
+        self.skip_ws_and_comments();
+        if self.peek() == Some(close) {
+            self.pos += 1;
+        } else {
+            self.skip_balanced(close, start)?;
+        }
+        if !name.is_empty() {
+            self.strings.insert(name, value);
+        }
+        Ok(())
+    }
+
+    fn parse_fields(
+        &mut self,
+        close: u8,
+        entry_pos: usize,
+        out: &mut BTreeMap<String, String>,
+    ) -> Result<(), Error> {
+        loop {
+            self.skip_ws_and_comments();
+            match self.peek() {
+                None => return Err(self.err(entry_pos, "unterminated BibTeX entry")),
+                Some(b) if b == close => {
+                    self.pos += 1;
+                    return Ok(());
+                }
+                Some(b',') => {
+                    self.pos += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            let name_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let name = self.src[name_start..self.pos].to_ascii_lowercase();
+            if name.is_empty() {
+                return Err(self.err(self.pos, "expected BibTeX field name"));
+            }
+            self.skip_ws_and_comments();
+            if self.peek() != Some(b'=') {
+                return Err(self.err(self.pos, format!("expected `=` after field `{name}`")));
+            }
+            self.pos += 1;
+            let value = self.parse_value(close)?;
+            self.skip_ws_and_comments();
+            if self.peek() == Some(b',') {
+                out.insert(name, value);
+                self.pos += 1;
+            } else if self.peek() == Some(close) {
+                out.insert(name, value);
+                self.pos += 1;
+                return Ok(());
+            } else {
+                return Err(self.err(
+                    self.pos,
+                    format!("expected `,` or `{}` after field `{name}`", close as char),
+                ));
+            }
+        }
+    }
+
+    fn parse_value(&mut self, close: u8) -> Result<String, Error> {
+        let mut combined = String::new();
+        loop {
+            self.skip_ws_and_comments();
+            let part = match self.peek() {
+                Some(b'{') => self.parse_braced()?,
+                Some(b'"') => self.parse_quoted()?,
+                Some(_) => {
+                    let start = self.pos;
+                    while let Some(b) = self.peek() {
+                        if b == b',' || b == close || b == b'#' || b.is_ascii_whitespace() {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let token = &self.src[start..self.pos];
+                    let lower = token.to_ascii_lowercase();
+                    self.strings
+                        .get(&lower)
+                        .cloned()
+                        .unwrap_or_else(|| token.to_string())
+                }
+                None => return Err(self.err(self.pos, "unexpected end of file in BibTeX value")),
+            };
+            combined.push_str(&part);
+            self.skip_ws_and_comments();
+            if self.peek() == Some(b'#') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(combined)
+    }
+
+    fn parse_braced(&mut self) -> Result<String, Error> {
+        let start = self.pos;
+        self.pos += 1; // '{'
+        let content_start = self.pos;
+        let mut depth = 1usize;
+        while let Some(b) = self.peek() {
+            if b == b'\\' && self.pos + 1 < self.bytes.len() {
+                self.pos += 2;
+                continue;
+            }
+            if b == b'{' {
+                depth += 1;
+            } else if b == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    let content = &self.src[content_start..self.pos];
+                    self.pos += 1;
+                    return Ok(content.to_string());
+                }
+            }
+            self.pos += 1;
+        }
+        Err(self.err(start, "unterminated `{...}` in BibTeX value"))
+    }
+
+    fn parse_quoted(&mut self) -> Result<String, Error> {
+        let start = self.pos;
+        self.pos += 1; // '"'
+        let content_start = self.pos;
+        let mut brace_depth = 0usize;
+        while let Some(b) = self.peek() {
+            if b == b'\\' && self.pos + 1 < self.bytes.len() {
+                self.pos += 2;
+                continue;
+            }
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            } else if b == b'"' && brace_depth == 0 {
+                let content = &self.src[content_start..self.pos];
+                self.pos += 1;
+                return Ok(content.to_string());
+            }
+            self.pos += 1;
+        }
+        Err(self.err(start, "unterminated `\"...\"` in BibTeX value"))
+    }
+}
+
+fn parse_year(raw: &str) -> Option<i64> {
+    let cleaned = clean_latex(raw);
+    let bytes = cleaned.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
+            let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
+            let next_ok = i + 4 == bytes.len() || !bytes[i + 4].is_ascii_digit();
+            if prev_ok && next_ok {
+                let y: i64 = cleaned[i..i + 4].parse().ok()?;
+                if (1000..=2999).contains(&y) {
+                    return Some(y);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits a BibTeX `author` / `editor` field on top-level `and` separators
+/// (respecting `{...}` groups) and normalizes `"Last, First"` names.
+pub fn parse_authors(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let chars: Vec<(usize, char)> = raw.char_indices().collect();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (byte_i, c) = chars[i];
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '\\' => {
+                i += 1;
+            }
+            _ if depth == 0 && c.is_whitespace() => {
+                // Check for whitespace + "and" + whitespace.
+                let mut j = i;
+                while j < chars.len() && chars[j].1.is_whitespace() {
+                    j += 1;
+                }
+                if j + 3 < chars.len()
+                    && chars[j].1.eq_ignore_ascii_case(&'a')
+                    && chars[j + 1].1.eq_ignore_ascii_case(&'n')
+                    && chars[j + 2].1.eq_ignore_ascii_case(&'d')
+                    && chars[j + 3].1.is_whitespace()
+                {
+                    parts.push(&raw[start..byte_i]);
+                    let mut k = j + 3;
+                    while k < chars.len() && chars[k].1.is_whitespace() {
+                        k += 1;
+                    }
+                    start = chars.get(k).map_or(raw.len(), |&(b, _)| b);
+                    i = k;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&raw[start..]);
+
+    let mut out = Vec::new();
+    for part in parts {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("others") {
+            continue;
+        }
+        let comma_parts = split_top_level_commas(trimmed);
+        let formatted = match comma_parts.as_slice() {
+            [single] => clean_latex(single),
+            [last, first] => {
+                let first = clean_latex(first);
+                let last = clean_latex(last);
+                if first.is_empty() {
+                    last
+                } else {
+                    format!("{first} {last}")
+                }
+            }
+            [last, jr, first, ..] => {
+                let last = clean_latex(last);
+                let jr = clean_latex(jr);
+                let first = clean_latex(first);
+                // Keep `Last, First Jr.` so surname() extracts `Last` cleanly.
+                let rest = [first, jr]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if rest.is_empty() {
+                    last
+                } else {
+                    format!("{last}, {rest}")
+                }
+            }
+            [] => String::new(),
+        };
+        if !formatted.is_empty() {
+            out.push(formatted);
+        }
+    }
+    out
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut prev_bs = false;
+    for (i, c) in s.char_indices() {
+        if prev_bs {
+            prev_bs = false;
+            continue;
+        }
+        match c {
+            '\\' => prev_bs = true,
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Cleans common LaTeX escapes and grouping braces from a BibTeX field value
+/// and collapses whitespace.
+pub fn clean_latex(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '{' | '}' => {
+                i += 1;
+            }
+            '~' => {
+                out.push(' ');
+                i += 1;
+            }
+            '-' if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] == '-' => {
+                out.push('—');
+                i += 3;
+            }
+            '-' if i + 1 < chars.len() && chars[i + 1] == '-' => {
+                out.push('–');
+                i += 2;
+            }
+            '\\' if i + 1 < chars.len() => {
+                let next = chars[i + 1];
+                match next {
+                    '&' | '%' | '_' | '$' | '#' | '{' | '}' => {
+                        out.push(next);
+                        i += 2;
+                    }
+                    '\\' | ',' | ';' | ':' | ' ' => {
+                        out.push(' ');
+                        i += 2;
+                    }
+                    '!' => {
+                        i += 2;
+                    }
+                    '\'' | '`' | '"' | '^' | '~' | '=' | '.' => {
+                        if let Some((composed, consumed)) = decode_accent(next, &chars[i + 2..]) {
+                            out.push(composed);
+                            i += 2 + consumed;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    c if c.is_ascii_alphabetic() => {
+                        let cmd_start = i + 1;
+                        let mut end = cmd_start;
+                        while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                            end += 1;
+                        }
+                        let cmd: String = chars[cmd_start..end].iter().collect();
+                        if let Some((composed, consumed)) = decode_named_latex(&cmd, &chars[end..])
+                        {
+                            out.push_str(composed);
+                            i = end + consumed;
+                        } else if matches!(cmd.as_str(), "c" | "v" | "u" | "H" | "r")
+                            && let Some((composed, consumed)) =
+                                decode_letter_accent(&cmd, &chars[end..])
+                        {
+                            out.push(composed);
+                            i = end + consumed;
+                        } else {
+                            // Formatting macros like \emph{...}, \textit{...}: drop command name, keep argument.
+                            i = end;
+                            if i < chars.len() && chars[i] == ' ' {
+                                i += 1;
+                            }
+                        }
+                    }
+                    _ => {
+                        out.push(next);
+                        i += 2;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    collapse_ws(&out)
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn next_accent_target(rest: &[char]) -> Option<(char, usize)> {
+    let mut k = 0;
+    while k < rest.len() && rest[k] == ' ' {
+        k += 1;
+    }
+    if k >= rest.len() {
+        return None;
+    }
+    if rest[k] == '{' {
+        // `{e}` or `{\i}`
+        if k + 2 < rest.len() && rest[k + 2] == '}' {
+            return Some((rest[k + 1], k + 3));
+        }
+        if k + 3 < rest.len() && rest[k + 1] == '\\' && rest[k + 2] == 'i' && rest[k + 3] == '}' {
+            return Some(('i', k + 4));
+        }
+        return None;
+    }
+    if rest[k] == '\\' && k + 1 < rest.len() && rest[k + 1] == 'i' {
+        return Some(('i', k + 2));
+    }
+    Some((rest[k], k + 1))
+}
+
+fn decode_accent(mark: char, rest: &[char]) -> Option<(char, usize)> {
+    let (base, consumed) = next_accent_target(rest)?;
+    let composed = match (mark, base) {
+        ('\'', 'a') => 'á',
+        ('\'', 'e') => 'é',
+        ('\'', 'i') => 'í',
+        ('\'', 'o') => 'ó',
+        ('\'', 'u') => 'ú',
+        ('\'', 'y') => 'ý',
+        ('\'', 'A') => 'Á',
+        ('\'', 'E') => 'É',
+        ('\'', 'I') => 'Í',
+        ('\'', 'O') => 'Ó',
+        ('\'', 'U') => 'Ú',
+        ('\'', 'c') => 'ć',
+        ('\'', 'n') => 'ń',
+        ('\'', 's') => 'ś',
+        ('\'', 'z') => 'ź',
+        ('`', 'a') => 'à',
+        ('`', 'e') => 'è',
+        ('`', 'i') => 'ì',
+        ('`', 'o') => 'ò',
+        ('`', 'u') => 'ù',
+        ('`', 'A') => 'À',
+        ('`', 'E') => 'È',
+        ('`', 'O') => 'Ò',
+        ('"', 'a') => 'ä',
+        ('"', 'e') => 'ë',
+        ('"', 'i') => 'ï',
+        ('"', 'o') => 'ö',
+        ('"', 'u') => 'ü',
+        ('"', 'y') => 'ÿ',
+        ('"', 'A') => 'Ä',
+        ('"', 'O') => 'Ö',
+        ('"', 'U') => 'Ü',
+        ('^', 'a') => 'â',
+        ('^', 'e') => 'ê',
+        ('^', 'i') => 'î',
+        ('^', 'o') => 'ô',
+        ('^', 'u') => 'û',
+        ('~', 'a') => 'ã',
+        ('~', 'n') => 'ñ',
+        ('~', 'o') => 'õ',
+        ('~', 'N') => 'Ñ',
+        ('=', 'a') => 'ā',
+        ('=', 'e') => 'ē',
+        ('=', 'o') => 'ō',
+        ('=', 'u') => 'ū',
+        ('.', 'z') => 'ż',
+        _ => return Some((base, consumed)),
+    };
+    Some((composed, consumed))
+}
+
+fn decode_letter_accent(cmd: &str, rest: &[char]) -> Option<(char, usize)> {
+    let (base, consumed) = next_accent_target(rest)?;
+    let composed = match (cmd, base) {
+        ("c", 'c') => 'ç',
+        ("c", 'C') => 'Ç',
+        ("c", 's') => 'ş',
+        ("v", 'c') => 'č',
+        ("v", 's') => 'š',
+        ("v", 'z') => 'ž',
+        ("v", 'r') => 'ř',
+        ("v", 'C') => 'Č',
+        ("v", 'S') => 'Š',
+        ("v", 'Z') => 'Ž',
+        ("u", 'g') => 'ğ',
+        ("H", 'o') => 'ő',
+        ("H", 'u') => 'ű',
+        ("r", 'a') => 'å',
+        ("r", 'A') => 'Å',
+        _ => base,
+    };
+    Some((composed, consumed))
+}
+
+fn decode_named_latex(cmd: &str, rest: &[char]) -> Option<(&'static str, usize)> {
+    let s = match cmd {
+        "ss" => "ß",
+        "ae" => "æ",
+        "AE" => "Æ",
+        "oe" => "œ",
+        "OE" => "Œ",
+        "o" => "ø",
+        "O" => "Ø",
+        "l" => "ł",
+        "L" => "Ł",
+        "aa" => "å",
+        "AA" => "Å",
+        _ => return None,
+    };
+    let consumed = if rest.first() == Some(&' ') { 1 } else { 0 };
+    Some((s, consumed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_bibtex_entries_strings_and_latex() {
+        let bib = r#"
+@string{JNT = "Journal of Number Theory"}
+@comment{ignored block {nested}}
+@article{baluyot2025,
+  title = {The {Alternative} Hypothesis for Zeros of the {Riemann} Zeta-Function},
+  author = {Baluyot, Siegfred Alan C. and Goldston, Daniel Alan and P{\'o}lya, Gy{\"o}rgy},
+  journal = JNT,
+  year = 2025,
+  abstract = {We study zeros spaced at multiples of 1/2 -- see Section 2 \& 3.},
+}
+@inproceedings(harper2013,
+  title = "Sharp conditional bounds" # " for moments",
+  author = "Adam J. Harper and others",
+  date = {2013-05-14},
+)
+"#;
+        let entries = parse_bibtex(bib, "refs.bib").unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].key, "baluyot2025");
+        assert_eq!(
+            entries[0].title.as_deref(),
+            Some("The Alternative Hypothesis for Zeros of the Riemann Zeta-Function")
+        );
+        assert_eq!(
+            entries[0].authors,
+            vec![
+                "Siegfred Alan C. Baluyot",
+                "Daniel Alan Goldston",
+                "György Pólya",
+            ]
+        );
+        assert_eq!(entries[0].year, Some(2025));
+        assert_eq!(
+            entries[0].abstract_text.as_deref(),
+            Some("We study zeros spaced at multiples of 1/2 – see Section 2 & 3.")
+        );
+
+        assert_eq!(entries[1].key, "harper2013");
+        assert_eq!(
+            entries[1].title.as_deref(),
+            Some("Sharp conditional bounds for moments")
+        );
+        assert_eq!(entries[1].authors, vec!["Adam J. Harper"]);
+        assert_eq!(entries[1].year, Some(2013));
+    }
+
+    #[test]
+    fn rejects_duplicate_bibtex_keys() {
+        let bib = "@article{k1, title={A}}\n@misc{k1, title={B}}\n";
+        let err = parse_bibtex(bib, "refs.bib").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refs.bib:2: duplicate BibTeX key `k1` (first on line 1)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn preserves_corporate_authors_and_suffixes() {
+        assert_eq!(
+            parse_authors("{National Institute of Standards and Technology} and Smith, Jr., John"),
+            vec![
+                "National Institute of Standards and Technology",
+                "Smith, John Jr.",
+            ]
+        );
+    }
+
+    #[test]
+    fn cleans_latex_math_spacing_without_inserting_punctuation() {
+        assert_eq!(
+            clean_latex(r"42.5\,\% and $p\,<\,0.01$"),
+            "42.5 % and $p < 0.01$"
+        );
+        assert_eq!(clean_latex(r"a\;b\:c\!d\ e"), "a b cd e");
+        assert_eq!(path_to_posix(Path::new("/")), "/");
+    }
+}

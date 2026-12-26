@@ -2158,7 +2158,9 @@ static MASKS: LazyLock<Vec<(MaskKind, Regex)>> = LazyLock::new(|| {
 
 /// Checks one document and returns its findings and counts.
 pub fn check_document(p: &Project, file: &str, src: String, order: usize) -> (Vec<Finding>, Stats) {
-    let doc = Doc::parse(src, &p.cfg.citations, &p.cfg.reference_list.headings);
+    let doc = Doc::parse_with_filter(src, &p.cfg.citations, &p.cfg.reference_list.headings, |c| {
+        !doc::is_bracketed_year(c, &p.cfg.citation_years, |k| p.registry.index(k).is_some())
+    });
     let mut ctx = Ctx {
         p,
         doc: &doc,

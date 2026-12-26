@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 
-use crate::config::CitationPattern;
+use crate::config::{CitationPattern, CitationYearsConfig};
 
 /// Stands for one citation in block text.
 pub const MARK: char = '\u{FFFC}';
@@ -208,6 +208,58 @@ static NUMBER_INTERVAL: LazyLock<Regex> = LazyLock::new(|| {
 /// after their commas, so they stay citations.
 fn is_number_interval(keys: &str) -> bool {
     NUMBER_INTERVAL.is_match(keys)
+}
+
+fn is_four_digit_year(s: &str, year_min: u64, year_max: u64) -> bool {
+    if s.len() != 4 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    s.parse::<u64>()
+        .is_ok_and(|v| (year_min..=year_max).contains(&v))
+}
+
+fn is_year_key(key: &str, year_min: u64, year_max: u64) -> bool {
+    if is_four_digit_year(key, year_min, year_max) {
+        return true;
+    }
+    // `parse_keys` leaves ranges wider than 200 (such as `[1644-1911]`) unexpanded.
+    if let Some((a, b)) = key.split_once(['-', '\u{2013}']) {
+        let (a, b) = (a.trim(), b.trim());
+        if is_four_digit_year(a, year_min, year_max)
+            && is_four_digit_year(b, year_min, year_max)
+            && let (Ok(av), Ok(bv)) = (a.parse::<u64>(), b.parse::<u64>())
+        {
+            return av <= bv;
+        }
+    }
+    false
+}
+
+/// True when a matched citation is a plain bracketed four-digit year or year
+/// range (such as `[1835]` or `[1573-1620]`) in `cfg.year_min..=cfg.year_max`
+/// whose keys are all absent from the registry.
+pub fn is_bracketed_year(
+    c: &Citation,
+    cfg: &CitationYearsConfig,
+    has_key: impl Fn(&str) -> bool,
+) -> bool {
+    if !cfg.exclude_years || c.label.is_some() || c.keys.is_empty() {
+        return false;
+    }
+    let Some(inner) = c.raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    if !inner.chars().all(|ch| {
+        ch.is_ascii_digit() || ch.is_whitespace() || matches!(ch, ',' | ';' | '-' | '\u{2013}')
+    }) {
+        return false;
+    }
+    if c.keys.iter().any(|k| has_key(k)) {
+        return false;
+    }
+    c.keys
+        .iter()
+        .all(|k| is_year_key(k, cfg.year_min, cfg.year_max))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,6 +644,7 @@ fn find_citations(
     src: &str,
     patterns: &[CitationPattern],
     math: &[(usize, usize)],
+    keep: impl Fn(&Citation) -> bool,
 ) -> Vec<Citation> {
     let mut found: Vec<Citation> = Vec::new();
     for p in patterns {
@@ -622,13 +675,17 @@ fn find_citations(
             {
                 continue;
             }
-            found.push(Citation {
+            let cite = Citation {
                 keys,
                 label: caps.name("label").map(|m| m.as_str().to_string()),
                 start: span.start(),
                 end: span.end(),
                 raw: span.as_str().to_string(),
-            });
+            };
+            if !keep(&cite) {
+                continue;
+            }
+            found.push(cite);
         }
     }
     found.sort_by_key(|c| c.start);
@@ -870,6 +927,15 @@ fn under_headings(blocks: &[Block], headings: &[String]) -> Vec<bool> {
 
 impl Doc {
     pub fn parse(src: String, patterns: &[CitationPattern], reference_headings: &[String]) -> Doc {
+        Self::parse_with_filter(src, patterns, reference_headings, |_| true)
+    }
+
+    pub fn parse_with_filter(
+        src: String,
+        patterns: &[CitationPattern],
+        reference_headings: &[String],
+        keep_citation: impl Fn(&Citation) -> bool,
+    ) -> Doc {
         let mut line_starts = vec![0];
         line_starts.extend(src.match_indices('\n').map(|(i, _)| i + 1));
         let opts = Options::ENABLE_TABLES
@@ -879,7 +945,7 @@ impl Doc {
         let events: Vec<(Event<'_>, std::ops::Range<usize>)> =
             Parser::new_ext(&src, opts).into_offset_iter().collect();
         let math = find_math_spans(&src, &events);
-        let citations = find_citations(&src, patterns, &math);
+        let citations = find_citations(&src, patterns, &math, keep_citation);
         let mut b = Builder {
             src: &src,
             citations: &citations,
@@ -1371,5 +1437,41 @@ mod tests {
         );
         let keys: Vec<Vec<String>> = d.citations.iter().map(|c| c.keys.clone()).collect();
         assert_eq!(keys, [vec!["27".to_string()]]);
+    }
+
+    #[test]
+    fn bracketed_catalogue_years_are_filtered_when_absent_from_registry() {
+        let cfg = Config::from_toml(Path::new("/p"), "").unwrap();
+        let src = concat!(
+            "「道光15[1835]」 and \"光緒14 [1888]\" and 「明萬曆[1573-1620]」 and 「清[1644-1911]」.\n",
+            "Keep [1835](references.md#reference-1835), [@1835], [1835; p. 4], [999], [2101], [1840-1835].\n",
+        );
+        let d = Doc::parse_with_filter(
+            src.to_string(),
+            &cfg.citations,
+            &cfg.reference_list.headings,
+            |c| !is_bracketed_year(c, &cfg.citation_years, |_| false),
+        );
+        let raws: Vec<&str> = d.citations.iter().map(|c| c.raw.as_str()).collect();
+        assert_eq!(
+            raws,
+            [
+                "[1835](references.md#reference-1835)",
+                "[@1835]",
+                "[1835; p. 4]",
+                "[999]",
+                "[2101]",
+                "[1840-1835]",
+            ]
+        );
+        // When a key exists in the registry, it stays a citation.
+        let d_reg = Doc::parse_with_filter(
+            "See [1835] and [1573-1575].\n".to_string(),
+            &cfg.citations,
+            &cfg.reference_list.headings,
+            |c| !is_bracketed_year(c, &cfg.citation_years, |k| matches!(k, "1835" | "1574")),
+        );
+        let raws: Vec<&str> = d_reg.citations.iter().map(|c| c.raw.as_str()).collect();
+        assert_eq!(raws, ["[1835]", "[1573-1575]"]);
     }
 }

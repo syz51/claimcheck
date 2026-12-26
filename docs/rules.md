@@ -28,7 +28,8 @@ Citation patterns run on the raw Markdown, so link syntax such as `[3](reference
 - citations inside LaTeX math spans (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`), such as closed intervals like `$\lambda^2 \in [5, 50]$`; escaped `\$`, inline code and currency amounts (`$5 [1] and $10`) do not start math spans;
 - an inline link whose text happens to be a number, as in `[3](https://example.org)`;
 - bracketed intervals that start at zero or below, such as `[0, 1]` or `[-3, 0]`. `[1, 2]` reads as two citations;
-- bracketed intervals of numbers with thousands separators, such as the confidence interval `[118,900, 188,900]`. Each item must have thousands separators, and a comma plus a space must separate the items. This applies to every pattern with a `keys` group. `[487,598]` and `[323,579–583,590]` have no space after their commas, so they stay citations.
+- bracketed intervals of numbers with thousands separators, such as the confidence interval `[118,900, 188,900]`. Each item must have thousands separators, and a comma plus a space must separate the items. This applies to every pattern with a `keys` group. `[487,598]` and `[323,579–583,590]` have no space after their commas, so they stay citations;
+- plain bracketed four-digit years and year ranges within `[claimcheck.citations]` `year_min`..`year_max` (default `1000`..`2100`, controlled by `exclude_years`), such as catalogue dates `「道光15[1835]」` or `「明萬曆[1573-1620]」`, when none of their keys are in the registry. If any key in the bracket is in the registry, it resolves as a citation as usual. Explicit citation links (`[1835](references.md#reference-1835)`), Pandoc keys (`[@1835]`) and citations with locators (`[1835; p. 4]`) stay citations.
 
 A citation placed right after a full stop, as in `… pipeline. [2]` or `… pipeline.[2] Next`, belongs to the sentence it ends. In `[3; 9]` both numbers are keys; text after a semicolon that does not start with a digit, as in `[3; p. 4]`, is a locator.
 

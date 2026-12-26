@@ -3400,3 +3400,133 @@ fn init_subdir_matching_ignores_prior_source_only_stems_and_excludes_symlinked_s
         String::from_utf8_lossy(&check.stdout)
     );
 }
+
+#[test]
+fn bracketed_catalogue_years_are_not_citations_unless_in_registry() {
+    let fx = Fixture::new(
+        &[reference("1", Some("full"), &["texts/1.txt"])],
+        &[("texts/1.txt", "清道光二十至二十七年[1840-1847]\n")],
+        "",
+    );
+
+    // Single years and ranges in catalogue statements give no citation-unresolved
+    // finding and are not counted as citations.
+    let (f, stats) = check_document(
+        &fx.project,
+        "doc.md",
+        concat!(
+            "Catalogue statements: 「道光15[1835]」, \"光緒14 [1888]\", ",
+            "「明萬曆[1573-1620]」, 「明萬曆[1573–1620]」, ",
+            "「清道光二十至二十七年[1840-1847]」, 「清[1644-1911]」, ",
+            "「道光己未[1835]中夏」 and 「民國五年[1916]」.\n",
+        )
+        .to_string(),
+        0,
+    );
+    assert!(f.is_empty(), "expected no findings, got: {f:#?}");
+    assert_eq!(stats.citations, 0);
+    assert!(stats.citing.keys.is_empty());
+
+    // A quotation holding a bracketed year beside a real citation checks cleanly
+    // and keeps the real citation.
+    let (f, stats) = check_document(
+        &fx.project,
+        "doc.md",
+        "The imprint reads 「清道光二十至二十七年[1840-1847]」 [1].\n".to_string(),
+        0,
+    );
+    assert!(f.is_empty(), "expected no findings, got: {f:#?}");
+    assert_eq!(stats.citations, 1);
+    assert_eq!(stats.citations_resolved, 1);
+
+    // An uncited sentence with a bracketed catalogue year is still uncited.
+    let f = fx.check("The edition 「道光15[1835]」 outperforms earlier prints.\n");
+    assert_eq!(rules(&f), [(Rule::UncitedClaim, Severity::Warn)], "{f:#?}");
+
+    // A blockquote containing a bracketed catalogue year still inherits the
+    // preceding paragraph's citation.
+    let f = fx.check("The catalogue records [1]:\n\n> 清道光二十至二十七年[1840-1847]\n");
+    assert!(f.is_empty(), "expected no findings, got: {f:#?}");
+
+    // Numbers outside the year range still give citation-unresolved.
+    let f = fx.check("See [99], [999], [2101], [9999], [1573-2200] and [1840-1835].\n");
+    let unresolved: Vec<&str> = f
+        .iter()
+        .filter(|x| x.rule == Rule::CitationUnresolved)
+        .map(|x| x.data["citation"].as_str().unwrap())
+        .collect();
+    assert!(unresolved.contains(&"[99]"), "{unresolved:?}");
+    assert!(unresolved.contains(&"[999]"), "{unresolved:?}");
+    assert!(unresolved.contains(&"[2101]"), "{unresolved:?}");
+    assert!(unresolved.contains(&"[9999]"), "{unresolved:?}");
+    assert!(unresolved.contains(&"[1573-2200]"), "{unresolved:?}");
+    assert!(unresolved.contains(&"[1840-1835]"), "{unresolved:?}");
+
+    // Explicit citation links, Pandoc keys and locator citations stay citations.
+    let f = fx.check("See [1835](references.md#reference-1835), [@1835] and [1835; p. 4].\n");
+    assert_eq!(
+        rules(&f),
+        [
+            (Rule::CitationUnresolved, Severity::Error),
+            (Rule::CitationUnresolved, Severity::Error),
+            (Rule::CitationUnresolved, Severity::Error),
+        ],
+        "{f:#?}"
+    );
+}
+
+#[test]
+fn bracketed_year_resolves_when_in_registry_and_honors_config() {
+    // A bracketed number or range that is a registry key still resolves.
+    let fx = Fixture::new(
+        &[
+            reference("1835", Some("full"), &[]),
+            reference("1573", Some("full"), &[]),
+            reference("1574", Some("full"), &[]),
+        ],
+        &[],
+        "",
+    );
+    let (f, stats) = check_document(
+        &fx.project,
+        "doc.md",
+        "See [1835] and [1573-1574].\n".to_string(),
+        0,
+    );
+    assert!(f.is_empty(), "expected no findings, got: {f:#?}");
+    assert_eq!(stats.citations, 2);
+    assert_eq!(stats.citations_resolved, 2);
+
+    // A range where at least one key exists in the registry stays a citation and
+    // reports the missing key(s).
+    let f = fx.check("See [1573-1575].\n");
+    assert_eq!(
+        rules(&f),
+        [(Rule::CitationUnresolved, Severity::Error)],
+        "{f:#?}"
+    );
+    assert_eq!(f[0].data["reference"], json!("1575"));
+
+    // Disabling `exclude_years` restores `citation-unresolved` on `[1835]`.
+    let fx_off = Fixture::new(&[], &[], "[claimcheck.citations]\nexclude_years = false\n");
+    let f = fx_off.check("Catalogue 「道光15[1835]」.\n");
+    assert_eq!(
+        rules(&f),
+        [(Rule::CitationUnresolved, Severity::Error)],
+        "{f:#?}"
+    );
+
+    // Tightening `[claimcheck.citations]` `year_min`/`year_max` limits the skip.
+    let fx_narrow = Fixture::new(
+        &[],
+        &[],
+        "[claimcheck.citations]\nyear_min = 1900\nyear_max = 2000\n",
+    );
+    let f = fx_narrow.check("Catalogue 「道光15[1835]」, 「民國五年[1916]」 and 「[2025]」.\n");
+    let unresolved: Vec<&str> = f
+        .iter()
+        .filter(|x| x.rule == Rule::CitationUnresolved)
+        .map(|x| x.data["reference"].as_str().unwrap())
+        .collect();
+    assert_eq!(unresolved, ["1835", "2025"]);
+}

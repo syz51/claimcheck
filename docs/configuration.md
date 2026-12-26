@@ -72,6 +72,9 @@ patterns = [
   '\[(?P<keys>[1-9]\d*(?:\s*[,;\x{2013}-]\s*[1-9]\d*)*)(?:\s*;\s*[^\[\]\n\d\s][^\[\]\n]*)?\]', # [3], [3, 5-7], [3; 9], [3; p. 4]
   '\[(?P<keys>[^\[\]]*@[^\[\]]+)\]',                                    # [@key], [see @a; @b]
 ]
+exclude_years = true      # ignore plain bracketed four-digit years/ranges absent from the registry
+year_min = 1000
+year_max = 2100
 
 [claimcheck.quotes]
 min_words = 3          # shorter quotations are terms, not quotations

@@ -312,10 +312,44 @@ pub struct KeptQuote {
     pub skeleton: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// Controls when plain bracketed four-digit years and year ranges (such as
+/// `[1835]` or `[1573-1620]`) are ignored as citations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CitationYearsConfig {
+    pub exclude_years: bool,
+    pub year_min: u64,
+    pub year_max: u64,
+}
+
+impl Default for CitationYearsConfig {
+    fn default() -> Self {
+        CitationYearsConfig {
+            exclude_years: true,
+            year_min: 1000,
+            year_max: 2100,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct CitationsToml {
     patterns: Option<Vec<String>>,
+    exclude_years: bool,
+    year_min: u64,
+    year_max: u64,
+}
+
+impl Default for CitationsToml {
+    fn default() -> Self {
+        let years = CitationYearsConfig::default();
+        CitationsToml {
+            patterns: None,
+            exclude_years: years.exclude_years,
+            year_min: years.year_min,
+            year_max: years.year_max,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -385,6 +419,7 @@ pub struct Config {
     pub paths: Vec<PathBuf>,
     pub exclude: Vec<PathBuf>,
     pub citations: Vec<CitationPattern>,
+    pub citation_years: CitationYearsConfig,
     pub quotes: QuotesConfig,
     pub numbers: NumbersConfig,
     pub claims: Claims,
@@ -778,6 +813,11 @@ impl Config {
             config_path,
             registry,
             citations,
+            citation_years: CitationYearsConfig {
+                exclude_years: cc.citations.exclude_years,
+                year_min: cc.citations.year_min,
+                year_max: cc.citations.year_max,
+            },
             quotes: cc.quotes,
             numbers: cc.numbers,
             claims: Claims {
@@ -885,7 +925,22 @@ mod tests {
         let c = Config::from_toml(Path::new("/p"), "").unwrap();
         assert_eq!(c.registry, Path::new("/p/references.jsonl"));
         assert_eq!(c.citations.len(), 3);
+        assert!(c.citation_years.exclude_years);
+        assert_eq!(c.citation_years.year_min, 1000);
+        assert_eq!(c.citation_years.year_max, 2100);
         assert_eq!(c.quotes.min_words, 3);
+    }
+
+    #[test]
+    fn citation_years_config_overrides() {
+        let c = Config::from_toml(
+            Path::new("/p"),
+            "[claimcheck.citations]\nexclude_years = false\nyear_min = 1900\nyear_max = 2000\n",
+        )
+        .unwrap();
+        assert!(!c.citation_years.exclude_years);
+        assert_eq!(c.citation_years.year_min, 1900);
+        assert_eq!(c.citation_years.year_max, 2000);
     }
 
     #[test]

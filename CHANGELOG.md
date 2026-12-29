@@ -2,6 +2,11 @@
 
 Notable changes to `claimcheck`, in reverse chronological order.
 
+## 0.17.1 — 2026-12-29
+
+- Ignore plain bracketed four-digit catalogue years and ascending year ranges (e.g. `[1835]`, `[1573-1620]`) absent from the registry via `[claimcheck.citations]` `exclude_years` (default `true`), `year_min` (default `1000`), and `year_max` (default `2100`), while keeping registry keys, out-of-range numbers, reversed ranges, explicit reference links, Pandoc keys, and locator citations checked (`#33`).
+- CI: pin the MSRV job to `dtolnay/rust-toolchain@master` with `toolchain: "1.88.0"` and ignore `dtolnay/rust-toolchain` in Dependabot (`#34`), and bump `actions/checkout` from v5 to v7 (`#29`).
+
 ## 0.17.0 — 2026-12-18
 
 - Add `claimcheck init` (`--bib`, `--sources`, `--path`, `--depth`, `--config`, `--registry`, `--force`, `--update-registry`) to scaffold `research.toml` and an `rf.reference/1` `references.jsonl` (with SHA-256 text hashes, BibTeX metadata/abstracts, and source-directory auto-exclusion) without hand-authoring JSONL.

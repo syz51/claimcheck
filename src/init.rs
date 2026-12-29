@@ -341,12 +341,19 @@ fn render_config(opts: &InitOptions) -> String {
     out
 }
 
+/// Maps a BibTeX/BibLaTeX entry type onto the `rf.reference/1` `type` vocabulary
+/// (`paper`, `dataset`, `software`, `web`, `standard`, `other`).
 fn map_bib_type(ty: &str) -> &'static str {
-    match ty {
-        "book" | "inbook" | "incollection" => "book",
-        "phdthesis" | "mastersthesis" => "thesis",
-        "techreport" => "report",
-        "online" | "webpage" | "misc" => "web",
+    match ty.to_ascii_lowercase().as_str() {
+        "software" => "software",
+        "dataset" => "dataset",
+        "standard" => "standard",
+        "online" | "webpage" | "misc" | "electronic" => "web",
+        "book" | "inbook" | "incollection" | "booklet" | "collection" | "mvbook"
+        | "mvcollection" | "mvreference" | "reference" | "inreference" | "phdthesis"
+        | "mastersthesis" | "thesis" | "manual" | "patent" | "periodical" => "other",
+        // @article, @inproceedings, @conference, @proceedings, @techreport, @report,
+        // @unpublished, and any remaining entry types default to "paper".
         _ => "paper",
     }
 }
@@ -1396,5 +1403,115 @@ mod tests {
         );
         assert_eq!(clean_latex(r"a\;b\:c\!d\ e"), "a b cd e");
         assert_eq!(path_to_posix(Path::new("/")), "/");
+    }
+
+    const VALID_REF_TYPES: [&str; 6] = ["paper", "dataset", "software", "web", "standard", "other"];
+
+    #[test]
+    fn maps_bibtex_entry_types_to_valid_rf_reference_types() {
+        let cases = [
+            ("book", "other"),
+            ("inbook", "other"),
+            ("incollection", "other"),
+            ("phdthesis", "other"),
+            ("mastersthesis", "other"),
+            ("manual", "other"),
+            ("techreport", "paper"),
+            ("software", "software"),
+            ("dataset", "dataset"),
+            ("standard", "standard"),
+            ("online", "web"),
+            ("webpage", "web"),
+            ("misc", "web"),
+            ("article", "paper"),
+            ("inproceedings", "paper"),
+            ("conference", "paper"),
+            ("proceedings", "paper"),
+            ("unpublished", "paper"),
+            ("BOOK", "other"),
+            ("PhdThesis", "other"),
+            ("customtype", "paper"),
+        ];
+        for (bib_type, expected) in cases {
+            let mapped = map_bib_type(bib_type);
+            assert_eq!(mapped, expected, "unexpected mapping for @{bib_type}");
+            assert!(
+                VALID_REF_TYPES.contains(&mapped),
+                "mapped type `{mapped}` for @{bib_type} is outside rf.reference/1 vocabulary"
+            );
+        }
+    }
+
+    #[test]
+    fn init_project_emits_valid_rf_reference_types_from_bib() {
+        let root = std::env::temp_dir().join(format!(
+            "claimcheck-init-types-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let bib_path = root.join("refs.bib");
+        let bib = r#"
+@book{k_book, title={A Book}, author={Author, A.}, year=2020}
+@inbook{k_inbook, title={A Chapter}, author={Author, B.}, year=2020}
+@incollection{k_incollection, title={In Collection}, author={Author, C.}, year=2020}
+@phdthesis{k_phd, title={A PhD Thesis}, author={Author, D.}, year=2021}
+@mastersthesis{k_ms, title={A Masters Thesis}, author={Author, E.}, year=2021}
+@techreport{k_tr, title={A Tech Report}, author={Author, F.}, year=2022}
+@software{k_sw, title={A Software Tool}, author={Author, G.}, year=2023}
+@dataset{k_ds, title={A Dataset}, author={Author, H.}, year=2023}
+@online{k_web, title={A Web Page}, author={Author, I.}, year=2024}
+@standard{k_std, title={A Standard}, author={Author, J.}, year=2024}
+@article{k_art, title={An Article}, author={Author, K.}, year=2025}
+"#;
+        std::fs::write(&bib_path, bib).unwrap();
+
+        let opts = InitOptions {
+            root: root.clone(),
+            config_path: root.join("research.toml"),
+            registry_path: root.join("references.jsonl"),
+            bib: Some(bib_path),
+            sources: None,
+            paths: Vec::new(),
+            depth: None,
+            force: true,
+            update_registry: false,
+        };
+        let report = init_project(&opts).unwrap();
+        assert_eq!(report.from_bib, 11);
+
+        let content = std::fs::read_to_string(&opts.registry_path).unwrap();
+        let expected: HashMap<&str, &str> = HashMap::from([
+            ("k_book", "other"),
+            ("k_inbook", "other"),
+            ("k_incollection", "other"),
+            ("k_phd", "other"),
+            ("k_ms", "other"),
+            ("k_tr", "paper"),
+            ("k_sw", "software"),
+            ("k_ds", "dataset"),
+            ("k_web", "web"),
+            ("k_std", "standard"),
+            ("k_art", "paper"),
+        ]);
+
+        let mut seen = 0usize;
+        for line in content.lines() {
+            let val: Value = serde_json::from_str(line).unwrap();
+            let key = val["key"].as_str().unwrap();
+            let ty = val["type"].as_str().unwrap();
+            assert!(
+                VALID_REF_TYPES.contains(&ty),
+                "emitted type `{ty}` for key `{key}` is outside rf.reference/1 vocabulary"
+            );
+            assert_eq!(ty, expected[key], "unexpected type for key `{key}`");
+            seen += 1;
+        }
+        assert_eq!(seen, expected.len());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

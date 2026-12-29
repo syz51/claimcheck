@@ -3475,6 +3475,130 @@ fn init_extracts_bibtex_identifiers_venue_and_misc_arxiv_type() {
 }
 
 #[test]
+fn init_extracts_arxiv_fallback_from_bib_url_and_doi() {
+    let root = temp_project(&[(
+        "refs.bib",
+        r#"
+@misc{preprint_abs,
+  title = {Preprint via Abs URL},
+  author = {Doe, Jane},
+  year = 2024,
+  url = {https://arxiv.org/abs/2401.12345v2},
+}
+@misc{preprint_pdf,
+  title = {Preprint via PDF URL},
+  author = {Smith, Alex},
+  year = 2024,
+  url = {https://arxiv.org/pdf/2402.00001v3.pdf},
+}
+@misc{preprint_html,
+  title = {Preprint via HTML URL},
+  author = {Lee, Pat},
+  year = 2024,
+  url = {https://export.arxiv.org/html/2403.54321},
+}
+@misc{preprint_doi,
+  title = {Preprint via ArXiv DOI},
+  author = {Kim, Jo},
+  year = 2024,
+  doi = {https://doi.org/10.48550/arXiv.2404.99999},
+  url = {https://example.org/preprint-page},
+}
+@misc{non_arxiv_misc,
+  title = {Non ArXiv Resource},
+  author = {Team, Example},
+  year = 2024,
+  doi = {10.1145/12345.67890},
+  url = {https://example.org/abs/2401.12345},
+}
+@misc{lookalike_arxiv_host,
+  title = {Lookalike Host},
+  author = {Team, Mirror},
+  year = 2024,
+  url = {https://notarxiv.org/abs/2401.12345},
+}
+"#,
+    )]);
+
+    let init = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args(["init", "--bib", "refs.bib"])
+        .output()
+        .expect("run claimcheck init");
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let reg_path = root.join("references.jsonl");
+    let _reg = Registry::load(&reg_path, "references.jsonl").unwrap();
+    let lines: std::collections::HashMap<String, serde_json::Value> =
+        std::fs::read_to_string(&reg_path)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                (v["key"].as_str().unwrap().to_string(), v)
+            })
+            .collect();
+
+    assert_eq!(lines["preprint_abs"]["type"], "paper");
+    assert_eq!(lines["preprint_abs"]["ids"]["arxiv"], "2401.12345");
+    assert_eq!(lines["preprint_abs"]["version"], "v2");
+    assert_eq!(
+        lines["preprint_abs"]["ids"]["url"],
+        "https://arxiv.org/abs/2401.12345v2"
+    );
+
+    assert_eq!(lines["preprint_pdf"]["type"], "paper");
+    assert_eq!(lines["preprint_pdf"]["ids"]["arxiv"], "2402.00001");
+    assert_eq!(lines["preprint_pdf"]["version"], "v3");
+    assert_eq!(
+        lines["preprint_pdf"]["ids"]["url"],
+        "https://arxiv.org/pdf/2402.00001v3.pdf"
+    );
+
+    assert_eq!(lines["preprint_html"]["type"], "paper");
+    assert_eq!(lines["preprint_html"]["ids"]["arxiv"], "2403.54321");
+    assert!(lines["preprint_html"].get("version").is_none());
+    assert_eq!(
+        lines["preprint_html"]["ids"]["url"],
+        "https://export.arxiv.org/html/2403.54321"
+    );
+
+    assert_eq!(lines["preprint_doi"]["type"], "paper");
+    assert_eq!(lines["preprint_doi"]["ids"]["arxiv"], "2404.99999");
+    assert!(lines["preprint_doi"].get("version").is_none());
+    assert_eq!(
+        lines["preprint_doi"]["ids"]["doi"],
+        "10.48550/arXiv.2404.99999"
+    );
+    assert_eq!(
+        lines["preprint_doi"]["ids"]["url"],
+        "https://example.org/preprint-page"
+    );
+
+    assert_eq!(lines["non_arxiv_misc"]["type"], "web");
+    assert!(lines["non_arxiv_misc"]["ids"].get("arxiv").is_none());
+    assert!(lines["non_arxiv_misc"].get("version").is_none());
+    assert_eq!(lines["non_arxiv_misc"]["ids"]["doi"], "10.1145/12345.67890");
+    assert_eq!(
+        lines["non_arxiv_misc"]["ids"]["url"],
+        "https://example.org/abs/2401.12345"
+    );
+
+    assert_eq!(lines["lookalike_arxiv_host"]["type"], "web");
+    assert!(lines["lookalike_arxiv_host"]["ids"].get("arxiv").is_none());
+    assert!(lines["lookalike_arxiv_host"].get("version").is_none());
+    assert_eq!(
+        lines["lookalike_arxiv_host"]["ids"]["url"],
+        "https://notarxiv.org/abs/2401.12345"
+    );
+}
+
+#[test]
 fn bracketed_catalogue_years_are_not_citations_unless_in_registry() {
     let fx = Fixture::new(
         &[reference("1", Some("full"), &["texts/1.txt"])],

@@ -57,6 +57,11 @@ pub struct BibEntry {
     pub title: Option<String>,
     pub authors: Vec<String>,
     pub year: Option<i64>,
+    pub venue: Option<String>,
+    pub doi: Option<String>,
+    pub arxiv: Option<String>,
+    pub version: Option<String>,
+    pub url: Option<String>,
     pub abstract_text: Option<String>,
 }
 
@@ -115,6 +120,11 @@ pub fn init_project(opts: &InitOptions) -> Result<InitReport, Error> {
         title: Option<String>,
         authors: Vec<String>,
         year: Option<i64>,
+        venue: Option<String>,
+        doi: Option<String>,
+        arxiv: Option<String>,
+        version: Option<String>,
+        url: Option<String>,
         abstract_text: Option<String>,
         texts: Vec<AttachedText>,
     }
@@ -130,10 +140,15 @@ pub fn init_project(opts: &InitOptions) -> Result<InitReport, Error> {
             .or_insert_with(|| Some(entry.key.clone()));
         records.push(Pending {
             key: entry.key,
-            entry_type: map_bib_type(&entry.entry_type).to_string(),
+            entry_type: map_bib_entry_type(&entry.entry_type, entry.arxiv.is_some()).to_string(),
             title: entry.title,
             authors: entry.authors,
             year: entry.year,
+            venue: entry.venue,
+            doi: entry.doi,
+            arxiv: entry.arxiv,
+            version: entry.version,
+            url: entry.url,
             abstract_text: entry.abstract_text,
             texts: Vec::new(),
         });
@@ -184,6 +199,11 @@ pub fn init_project(opts: &InitOptions) -> Result<InitReport, Error> {
                     title: None,
                     authors: Vec::new(),
                     year: None,
+                    venue: None,
+                    doi: None,
+                    arxiv: None,
+                    version: None,
+                    url: None,
                     abstract_text: None,
                     texts: vec![attached],
                 });
@@ -215,6 +235,25 @@ pub fn init_project(opts: &InitOptions) -> Result<InitReport, Error> {
         }
         if let Some(year) = rec.year {
             obj.insert("year".into(), json!(year));
+        }
+        if let Some(venue) = &rec.venue {
+            obj.insert("venue".into(), json!(venue));
+        }
+        let mut ids = Map::new();
+        if let Some(doi) = &rec.doi {
+            ids.insert("doi".into(), json!(doi));
+        }
+        if let Some(arxiv) = &rec.arxiv {
+            ids.insert("arxiv".into(), json!(arxiv));
+        }
+        if let Some(url) = &rec.url {
+            ids.insert("url".into(), json!(url));
+        }
+        if !ids.is_empty() {
+            obj.insert("ids".into(), Value::Object(ids));
+        }
+        if let Some(version) = &rec.version {
+            obj.insert("version".into(), json!(version));
         }
         obj.insert("depth".into(), json!(depth.as_str()));
         let texts: Vec<Value> = rec
@@ -356,6 +395,15 @@ fn map_bib_type(ty: &str) -> &'static str {
         // @unpublished, and any remaining entry types default to "paper".
         _ => "paper",
     }
+}
+
+/// Maps a BibTeX entry type taking arXiv metadata into account: arXiv preprints
+/// exported as `@misc` map to `"paper"` instead of `"web"`.
+fn map_bib_entry_type(ty: &str, has_arxiv: bool) -> &'static str {
+    if has_arxiv && ty.eq_ignore_ascii_case("misc") {
+        return "paper";
+    }
+    map_bib_type(ty)
 }
 
 fn is_text_source(path: &Path) -> bool {
@@ -761,6 +809,31 @@ impl<'a> BibParser<'a> {
                 .get("year")
                 .and_then(|v| parse_year(v))
                 .or_else(|| fields.get("date").and_then(|v| parse_year(v)));
+            let venue = ["journal", "journaltitle", "booktitle"]
+                .iter()
+                .find_map(|k| {
+                    fields
+                        .get(*k)
+                        .map(|v| clean_latex(v))
+                        .filter(|s| !s.is_empty())
+                });
+            let doi = fields.get("doi").and_then(|v| normalize_doi(v));
+            let is_arxiv_eprint = ["archiveprefix", "eprinttype"]
+                .iter()
+                .filter_map(|k| fields.get(*k))
+                .any(|v| clean_bib_verbatim(v).eq_ignore_ascii_case("arxiv"));
+            let (arxiv, version) = fields
+                .get("eprint")
+                .filter(|raw| {
+                    is_arxiv_eprint || strip_prefix_ci(&clean_bib_verbatim(raw), "arxiv:").is_some()
+                })
+                .and_then(|v| parse_arxiv(v))
+                .or_else(|| fields.get("arxiv").and_then(|v| parse_arxiv(v)))
+                .map_or((None, None), |(id, ver)| (Some(id), ver));
+            let url = fields
+                .get("url")
+                .map(|v| clean_bib_verbatim(v))
+                .filter(|s| !s.is_empty());
             let abstract_text = fields
                 .get("abstract")
                 .map(|v| clean_latex(v))
@@ -772,6 +845,11 @@ impl<'a> BibParser<'a> {
                 title,
                 authors,
                 year,
+                venue,
+                doi,
+                arxiv,
+                version,
+                url,
                 abstract_text,
             });
         }
@@ -965,6 +1043,162 @@ impl<'a> BibParser<'a> {
         }
         Err(self.err(start, "unterminated `\"...\"` in BibTeX value"))
     }
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
+/// Unwraps a wrapping `\url{...}` macro when the opening brace closes at the
+/// end of `s`.
+fn unwrap_url_macro(s: &str) -> &str {
+    let Some(rest) = s.strip_prefix("\\url") else {
+        return s;
+    };
+    let rest = rest.trim_start();
+    if !rest.starts_with('{') || !rest.ends_with('}') {
+        return s;
+    }
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for (idx, c) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return if idx + 1 == rest.len() {
+                        &rest[1..rest.len() - 1]
+                    } else {
+                        s
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+/// Cleans BibTeX grouping braces and common LaTeX identifier escapes (`\_`,
+/// `\%`, `\&`, `\#`, `\$`, `\{`, `\}`, `\~{}`) without altering literal URL or
+/// DOI characters such as `~` or `--`.
+fn clean_bib_verbatim(raw: &str) -> String {
+    let unwrapped = unwrap_url_macro(raw.trim());
+    let chars: Vec<char> = unwrapped.chars().collect();
+    let mut out = String::with_capacity(unwrapped.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '{' | '}' => {
+                i += 1;
+            }
+            '\\' if i + 1 < chars.len() => {
+                let next = chars[i + 1];
+                match next {
+                    '_' | '%' | '&' | '#' | '$' | '{' | '}' => {
+                        out.push(next);
+                        i += 2;
+                    }
+                    '~' => {
+                        out.push('~');
+                        i += 2;
+                        if i + 1 < chars.len() && chars[i] == '{' && chars[i + 1] == '}' {
+                            i += 2;
+                        }
+                    }
+                    _ => {
+                        out.push('\\');
+                        i += 1;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Normalizes a BibTeX `doi` field by stripping `doi:` and `doi.org` /
+/// `dx.doi.org` URL prefixes.
+fn normalize_doi(raw: &str) -> Option<String> {
+    let cleaned = clean_bib_verbatim(raw);
+    let mut s = cleaned.as_str();
+    if let Some(rest) = strip_prefix_ci(s, "doi:") {
+        s = rest.trim_start();
+    }
+    let no_scheme = strip_prefix_ci(s, "https://")
+        .or_else(|| strip_prefix_ci(s, "http://"))
+        .unwrap_or(s);
+    if let Some(rest) = ["doi.org/", "dx.doi.org/", "www.doi.org/"]
+        .iter()
+        .find_map(|host| strip_prefix_ci(no_scheme, host))
+    {
+        let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+        s = rest.trim_end_matches('/');
+    }
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Parses an arXiv identifier from a BibTeX `eprint` or `arxiv` field,
+/// stripping any `arXiv:` prefix or `arxiv.org` URL and splitting an optional
+/// trailing `vN` version into `version`.
+fn parse_arxiv(raw: &str) -> Option<(String, Option<String>)> {
+    let cleaned = clean_bib_verbatim(raw);
+    let mut s = cleaned.as_str();
+    if let Some(rest) = strip_prefix_ci(s, "arxiv:") {
+        s = rest.trim_start();
+    } else {
+        let no_scheme = strip_prefix_ci(s, "https://")
+            .or_else(|| strip_prefix_ci(s, "http://"))
+            .unwrap_or(s);
+        if let Some(path) = ["arxiv.org/", "www.arxiv.org/", "export.arxiv.org/"]
+            .iter()
+            .find_map(|host| strip_prefix_ci(no_scheme, host))
+            && let Some(rest) = ["abs/", "pdf/", "html/"]
+                .iter()
+                .find_map(|kind| strip_prefix_ci(path, kind))
+        {
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+            let rest = rest.trim_end_matches('/');
+            s = rest
+                .strip_suffix(".pdf")
+                .or_else(|| rest.strip_suffix(".PDF"))
+                .unwrap_or(rest);
+        }
+    }
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(pos) = s.rfind(['v', 'V'])
+        && pos > 0
+        && s.as_bytes()[pos - 1].is_ascii_digit()
+    {
+        let digits = &s[pos + 1..];
+        if !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(v) = digits.parse::<u32>()
+            && v > 0
+        {
+            let base = s[..pos].trim_end();
+            if !base.is_empty() {
+                return Some((base.to_string(), Some(format!("v{v}"))));
+            }
+        }
+    }
+    Some((s.to_string(), None))
 }
 
 fn parse_year(raw: &str) -> Option<i64> {
@@ -1360,6 +1594,10 @@ mod tests {
         );
         assert_eq!(entries[0].year, Some(2025));
         assert_eq!(
+            entries[0].venue.as_deref(),
+            Some("Journal of Number Theory")
+        );
+        assert_eq!(
             entries[0].abstract_text.as_deref(),
             Some("We study zeros spaced at multiples of 1/2 – see Section 2 & 3.")
         );
@@ -1511,6 +1749,231 @@ mod tests {
             seen += 1;
         }
         assert_eq!(seen, expected.len());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalizes_doi_arxiv_url_and_venue_from_bibtex() {
+        assert_eq!(
+            normalize_doi("https://doi.org/10.1145/12345.67890"),
+            Some("10.1145/12345.67890".to_string())
+        );
+        assert_eq!(
+            normalize_doi("http://dx.doi.org/10.1145/12345.67890/"),
+            Some("10.1145/12345.67890".to_string())
+        );
+        assert_eq!(
+            normalize_doi("HTTPS://WWW.DOI.ORG/10.1000/a\\_b?ref=1"),
+            Some("10.1000/a_b".to_string())
+        );
+        assert_eq!(
+            normalize_doi("DOI: 10.1007/978-3-030-12345-6"),
+            Some("10.1007/978-3-030-12345-6".to_string())
+        );
+        assert_eq!(normalize_doi("doi:   "), None);
+        assert_eq!(normalize_doi("https://doi.org/"), None);
+
+        assert_eq!(
+            parse_arxiv("2601.11863v2"),
+            Some(("2601.11863".to_string(), Some("v2".to_string())))
+        );
+        assert_eq!(
+            parse_arxiv("arXiv:1706.03762"),
+            Some(("1706.03762".to_string(), None))
+        );
+        assert_eq!(
+            parse_arxiv("ARXIV: hep-th/9901001V3"),
+            Some(("hep-th/9901001".to_string(), Some("v3".to_string())))
+        );
+        assert_eq!(
+            parse_arxiv("https://arxiv.org/abs/2601.11863v1"),
+            Some(("2601.11863".to_string(), Some("v1".to_string())))
+        );
+        assert_eq!(parse_arxiv("arXiv:"), None);
+
+        let bib = r#"
+@article{doi_url,
+  title = {Article With Identifiers},
+  author = {Doe, Jane},
+  year = 2025,
+  journal = {Journal of {Testing} \& Verification},
+  doi = {https://doi.org/10.1145/12345.67890},
+  url = {\url{https://example.edu/\~{}jane/a--b\_c\%20d}},
+}
+@misc{arxiv_misc,
+  title = {ArXiv Preprint},
+  author = {Smith, Alex},
+  year = 2026,
+  eprint = {2601.11863v2},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.CL},
+  url = {https://arxiv.org/abs/2601.11863},
+}
+@inproceedings{biblatex_eprint,
+  title = {Conference Paper},
+  author = {Lee, Pat},
+  year = 2024,
+  booktitle = {Proceedings of {NeurIPS} 2024},
+  eprinttype = {arXiv},
+  eprint = {arXiv:2401.00001},
+}
+@article{explicit_arxiv,
+  title = {Explicit ArXiv Field},
+  author = {Kim, Jo},
+  year = 2025,
+  journaltitle = {Transactions on {AI}},
+  arxiv = {2501.01234v1},
+  doi = {doi:10.1000/xyz},
+}
+@article{non_arxiv_eprint,
+  title = {JSTOR Entry},
+  author = {Ng, Sam},
+  year = 2020,
+  journal = {},
+  booktitle = {Fallback Venue},
+  eprinttype = {jstor},
+  eprint = {1234567},
+  url = {https://example.org/~sam/paper--1},
+}
+"#;
+        let entries = parse_bibtex(bib, "refs.bib").unwrap();
+        assert_eq!(entries.len(), 5);
+
+        assert_eq!(
+            entries[0].venue.as_deref(),
+            Some("Journal of Testing & Verification")
+        );
+        assert_eq!(entries[0].doi.as_deref(), Some("10.1145/12345.67890"));
+        assert_eq!(entries[0].arxiv, None);
+        assert_eq!(entries[0].version, None);
+        assert_eq!(
+            entries[0].url.as_deref(),
+            Some("https://example.edu/~jane/a--b_c%20d")
+        );
+
+        assert_eq!(entries[1].arxiv.as_deref(), Some("2601.11863"));
+        assert_eq!(entries[1].version.as_deref(), Some("v2"));
+        assert_eq!(
+            entries[1].url.as_deref(),
+            Some("https://arxiv.org/abs/2601.11863")
+        );
+
+        assert_eq!(
+            entries[2].venue.as_deref(),
+            Some("Proceedings of NeurIPS 2024")
+        );
+        assert_eq!(entries[2].arxiv.as_deref(), Some("2401.00001"));
+        assert_eq!(entries[2].version, None);
+
+        assert_eq!(entries[3].venue.as_deref(), Some("Transactions on AI"));
+        assert_eq!(entries[3].arxiv.as_deref(), Some("2501.01234"));
+        assert_eq!(entries[3].version.as_deref(), Some("v1"));
+        assert_eq!(entries[3].doi.as_deref(), Some("10.1000/xyz"));
+
+        assert_eq!(entries[4].venue.as_deref(), Some("Fallback Venue"));
+        assert_eq!(entries[4].arxiv, None);
+        assert_eq!(entries[4].version, None);
+        assert_eq!(
+            entries[4].url.as_deref(),
+            Some("https://example.org/~sam/paper--1")
+        );
+    }
+
+    #[test]
+    fn init_project_emits_ids_venue_version_and_misc_arxiv_paper_type() {
+        let root = std::env::temp_dir().join(format!(
+            "claimcheck-init-ids-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let bib_path = root.join("refs.bib");
+        let bib = r#"
+@article{art_doi,
+  title = {Structured Retrieval},
+  author = {Ada Lovelace},
+  year = 2025,
+  journal = {Journal of Retrieval},
+  doi = {https://doi.org/10.1145/12345.67890},
+  url = {https://example.org/structured-retrieval},
+}
+@misc{preprint_arxiv,
+  title = {ArXiv Preprint Title},
+  author = {Alan Turing},
+  year = 2026,
+  archivePrefix = {arXiv},
+  eprint = {2601.11863v2},
+}
+@misc{web_misc,
+  title = {Project Homepage},
+  author = {Grace Hopper},
+  year = 2025,
+  url = {https://example.org/project},
+}
+@article{bare_entry,
+  title = {No Identifiers Here},
+  author = {Donald Knuth},
+  year = 1997,
+}
+"#;
+        std::fs::write(&bib_path, bib).unwrap();
+
+        let opts = InitOptions {
+            root: root.clone(),
+            config_path: root.join("research.toml"),
+            registry_path: root.join("references.jsonl"),
+            bib: Some(bib_path),
+            sources: None,
+            paths: Vec::new(),
+            depth: None,
+            force: true,
+            update_registry: false,
+        };
+        let report = init_project(&opts).unwrap();
+        assert_eq!(report.from_bib, 4);
+
+        let content = std::fs::read_to_string(&opts.registry_path).unwrap();
+        let records: HashMap<String, Value> = content
+            .lines()
+            .map(|line| {
+                let v: Value = serde_json::from_str(line).unwrap();
+                (v["key"].as_str().unwrap().to_string(), v)
+            })
+            .collect();
+
+        let art = &records["art_doi"];
+        assert_eq!(art["type"], "paper");
+        assert_eq!(art["venue"], "Journal of Retrieval");
+        assert_eq!(art["ids"]["doi"], "10.1145/12345.67890");
+        assert_eq!(
+            art["ids"]["url"],
+            "https://example.org/structured-retrieval"
+        );
+        assert!(art["ids"].get("arxiv").is_none());
+        assert!(art.get("version").is_none());
+
+        let arxiv = &records["preprint_arxiv"];
+        assert_eq!(arxiv["type"], "paper");
+        assert_eq!(arxiv["ids"]["arxiv"], "2601.11863");
+        assert_eq!(arxiv["version"], "v2");
+        assert!(arxiv["ids"].get("doi").is_none());
+        assert!(arxiv["ids"].get("url").is_none());
+
+        let web = &records["web_misc"];
+        assert_eq!(web["type"], "web");
+        assert_eq!(web["ids"]["url"], "https://example.org/project");
+        assert!(web["ids"].get("arxiv").is_none());
+        assert!(web.get("version").is_none());
+
+        let bare = &records["bare_entry"];
+        assert_eq!(bare["type"], "paper");
+        assert!(bare.get("ids").is_none());
+        assert!(bare.get("venue").is_none());
+        assert!(bare.get("version").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

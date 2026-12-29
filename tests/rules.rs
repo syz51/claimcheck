@@ -3402,6 +3402,79 @@ fn init_subdir_matching_ignores_prior_source_only_stems_and_excludes_symlinked_s
 }
 
 #[test]
+fn init_extracts_bibtex_identifiers_venue_and_misc_arxiv_type() {
+    let root = temp_project(&[(
+        "refs.bib",
+        r#"
+@article{smith2025,
+  title = {Deterministic Verification},
+  author = {Smith, Ada},
+  year = 2025,
+  journal = {Journal of Verification},
+  doi = {https://doi.org/10.1145/12345.67890},
+  url = {https://example.org/~smith/paper--1},
+}
+@misc{yousuf2026,
+  title = {Utilizing Metadata for Better RAG},
+  author = {Yousuf, Raquib Bin},
+  year = 2026,
+  eprint = {2601.11863v1},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.IR},
+}
+@misc{project_site,
+  title = {Project Documentation},
+  author = {Team, Example},
+  year = 2025,
+  url = {https://example.org/docs},
+}
+"#,
+    )]);
+
+    let init = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+        .current_dir(&root)
+        .args(["init", "--bib", "refs.bib"])
+        .output()
+        .expect("run claimcheck init");
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let reg_path = root.join("references.jsonl");
+    let _reg = Registry::load(&reg_path, "references.jsonl").unwrap();
+    let lines: std::collections::HashMap<String, serde_json::Value> =
+        std::fs::read_to_string(&reg_path)
+            .unwrap()
+            .lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                (v["key"].as_str().unwrap().to_string(), v)
+            })
+            .collect();
+
+    assert_eq!(lines["smith2025"]["type"], "paper");
+    assert_eq!(lines["smith2025"]["venue"], "Journal of Verification");
+    assert_eq!(lines["smith2025"]["ids"]["doi"], "10.1145/12345.67890");
+    assert_eq!(
+        lines["smith2025"]["ids"]["url"],
+        "https://example.org/~smith/paper--1"
+    );
+
+    assert_eq!(lines["yousuf2026"]["type"], "paper");
+    assert_eq!(lines["yousuf2026"]["ids"]["arxiv"], "2601.11863");
+    assert_eq!(lines["yousuf2026"]["version"], "v1");
+
+    assert_eq!(lines["project_site"]["type"], "web");
+    assert_eq!(
+        lines["project_site"]["ids"]["url"],
+        "https://example.org/docs"
+    );
+}
+
+#[test]
 fn bracketed_catalogue_years_are_not_citations_unless_in_registry() {
     let fx = Fixture::new(
         &[reference("1", Some("full"), &["texts/1.txt"])],

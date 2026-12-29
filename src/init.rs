@@ -818,6 +818,10 @@ impl<'a> BibParser<'a> {
                         .filter(|s| !s.is_empty())
                 });
             let doi = fields.get("doi").and_then(|v| normalize_doi(v));
+            let url = fields
+                .get("url")
+                .map(|v| clean_bib_verbatim(v))
+                .filter(|s| !s.is_empty());
             let is_arxiv_eprint = ["archiveprefix", "eprinttype"]
                 .iter()
                 .filter_map(|k| fields.get(*k))
@@ -829,11 +833,9 @@ impl<'a> BibParser<'a> {
                 })
                 .and_then(|v| parse_arxiv(v))
                 .or_else(|| fields.get("arxiv").and_then(|v| parse_arxiv(v)))
+                .or_else(|| doi.as_deref().and_then(parse_arxiv_doi))
+                .or_else(|| url.as_deref().and_then(parse_arxiv_url))
                 .map_or((None, None), |(id, ver)| (Some(id), ver));
-            let url = fields
-                .get("url")
-                .map(|v| clean_bib_verbatim(v))
-                .filter(|s| !s.is_empty());
             let abstract_text = fields
                 .get("abstract")
                 .map(|v| clean_latex(v))
@@ -1051,6 +1053,12 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
         .then(|| &s[prefix.len()..])
 }
 
+fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(start..)?;
+    tail.eq_ignore_ascii_case(suffix).then(|| &s[..start])
+}
+
 /// Unwraps a wrapping `\url{...}` macro when the opening brace closes at the
 /// end of `s`.
 fn unwrap_url_macro(s: &str) -> &str {
@@ -1151,34 +1159,9 @@ fn normalize_doi(raw: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// Parses an arXiv identifier from a BibTeX `eprint` or `arxiv` field,
-/// stripping any `arXiv:` prefix or `arxiv.org` URL and splitting an optional
-/// trailing `vN` version into `version`.
-fn parse_arxiv(raw: &str) -> Option<(String, Option<String>)> {
-    let cleaned = clean_bib_verbatim(raw);
-    let mut s = cleaned.as_str();
-    if let Some(rest) = strip_prefix_ci(s, "arxiv:") {
-        s = rest.trim_start();
-    } else {
-        let no_scheme = strip_prefix_ci(s, "https://")
-            .or_else(|| strip_prefix_ci(s, "http://"))
-            .unwrap_or(s);
-        if let Some(path) = ["arxiv.org/", "www.arxiv.org/", "export.arxiv.org/"]
-            .iter()
-            .find_map(|host| strip_prefix_ci(no_scheme, host))
-            && let Some(rest) = ["abs/", "pdf/", "html/"]
-                .iter()
-                .find_map(|kind| strip_prefix_ci(path, kind))
-        {
-            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
-            let rest = rest.trim_end_matches('/');
-            s = rest
-                .strip_suffix(".pdf")
-                .or_else(|| rest.strip_suffix(".PDF"))
-                .unwrap_or(rest);
-        }
-    }
-    let s = s.trim();
+/// Splits an optional trailing `vN` (`N > 0`) version from a bare arXiv id.
+fn split_arxiv_version(raw: &str) -> Option<(String, Option<String>)> {
+    let s = raw.trim();
     if s.is_empty() {
         return None;
     }
@@ -1199,6 +1182,54 @@ fn parse_arxiv(raw: &str) -> Option<(String, Option<String>)> {
         }
     }
     Some((s.to_string(), None))
+}
+
+/// Extracts the bare arXiv id segment from an `arxiv.org` `/abs/`, `/pdf/`, or
+/// `/html/` URL. Returns `None` for non-arXiv hosts or other paths.
+fn strip_arxiv_url_path(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    let no_scheme = strip_prefix_ci(s, "https://")
+        .or_else(|| strip_prefix_ci(s, "http://"))
+        .unwrap_or(s);
+    let path = ["arxiv.org/", "www.arxiv.org/", "export.arxiv.org/"]
+        .iter()
+        .find_map(|host| strip_prefix_ci(no_scheme, host))?;
+    let rest = ["abs/", "pdf/", "html/"]
+        .iter()
+        .find_map(|kind| strip_prefix_ci(path, kind))?;
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let rest = rest.trim_end_matches('/');
+    Some(strip_suffix_ci(rest, ".pdf").unwrap_or(rest))
+}
+
+/// Parses an arXiv identifier from a BibTeX `eprint` or `arxiv` field,
+/// stripping any `arXiv:` prefix or `arxiv.org` URL and splitting an optional
+/// trailing `vN` version into `version`.
+fn parse_arxiv(raw: &str) -> Option<(String, Option<String>)> {
+    let cleaned = clean_bib_verbatim(raw);
+    let s = cleaned.as_str();
+    let candidate = if let Some(rest) = strip_prefix_ci(s, "arxiv:") {
+        rest.trim_start()
+    } else if let Some(rest) = strip_arxiv_url_path(s) {
+        rest
+    } else {
+        s
+    };
+    split_arxiv_version(candidate)
+}
+
+/// Extracts an arXiv identifier and optional version from a normalized arXiv
+/// DOI (`10.48550/arXiv.<id>`, matched case-insensitively).
+fn parse_arxiv_doi(doi: &str) -> Option<(String, Option<String>)> {
+    let rest = strip_prefix_ci(doi.trim(), "10.48550/arxiv.")?;
+    split_arxiv_version(rest)
+}
+
+/// Extracts an arXiv identifier and optional version from an `arxiv.org`
+/// `/abs/`, `/pdf/`, or `/html/` URL. Returns `None` for non-arXiv URLs.
+fn parse_arxiv_url(url: &str) -> Option<(String, Option<String>)> {
+    let rest = strip_arxiv_url_path(url)?;
+    split_arxiv_version(rest)
 }
 
 fn parse_year(raw: &str) -> Option<i64> {
@@ -1974,6 +2005,216 @@ mod tests {
         assert!(bare.get("ids").is_none());
         assert!(bare.get("venue").is_none());
         assert!(bare.get("version").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_arxiv_fallback_from_doi_and_url_only_for_arxiv_targets() {
+        assert_eq!(
+            parse_arxiv_doi("10.48550/arXiv.2401.12345"),
+            Some(("2401.12345".to_string(), None))
+        );
+        assert_eq!(
+            parse_arxiv_doi("10.48550/ARXIV.2401.12345v2"),
+            Some(("2401.12345".to_string(), Some("v2".to_string())))
+        );
+        assert_eq!(
+            parse_arxiv_doi("10.48550/arxiv.hep-th/9901001V3"),
+            Some(("hep-th/9901001".to_string(), Some("v3".to_string())))
+        );
+        assert_eq!(parse_arxiv_doi("10.1145/12345.67890"), None);
+        assert_eq!(parse_arxiv_doi("10.48550/other.2401.12345"), None);
+        assert_eq!(parse_arxiv_doi("10.48550/arXiv."), None);
+        assert_eq!(parse_arxiv_doi("10.48550/arXiv.   "), None);
+
+        assert_eq!(
+            parse_arxiv_url("https://arxiv.org/abs/2401.12345v2"),
+            Some(("2401.12345".to_string(), Some("v2".to_string())))
+        );
+        assert_eq!(
+            parse_arxiv_url("http://www.arxiv.org/pdf/2401.12345v3.pdf"),
+            Some(("2401.12345".to_string(), Some("v3".to_string())))
+        );
+        assert_eq!(
+            parse_arxiv_url("https://export.arxiv.org/html/2401.12345v1/"),
+            Some(("2401.12345".to_string(), Some("v1".to_string())))
+        );
+        assert_eq!(
+            parse_arxiv_url("https://arxiv.org/pdf/hep-th/9901001.Pdf?download=1#page=2"),
+            Some(("hep-th/9901001".to_string(), None))
+        );
+        assert_eq!(parse_arxiv_url("https://arxiv.org/abs/"), None);
+        assert_eq!(parse_arxiv_url("https://arxiv.org/pdf/.pdf"), None);
+        assert_eq!(parse_arxiv_url("https://arxiv.org/list/cs.CL/recent"), None);
+        assert_eq!(parse_arxiv_url("https://notarxiv.org/abs/2401.12345"), None);
+        assert_eq!(
+            parse_arxiv_url("https://arxiv.org.example.com/abs/2401.12345"),
+            None
+        );
+        assert_eq!(
+            parse_arxiv_url("https://example.org/arxiv.org/abs/2401.12345"),
+            None
+        );
+        assert_eq!(parse_arxiv_url("https://example.org/abs/2401.12345"), None);
+    }
+
+    #[test]
+    fn init_project_extracts_arxiv_from_doi_and_url_and_preserves_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "claimcheck-init-arxiv-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let bib_path = root.join("refs.bib");
+        let bib = r#"
+@misc{from_abs_url,
+  title = {Preprint via Abs URL},
+  author = {Doe, Jane},
+  year = 2024,
+  url = {https://arxiv.org/abs/2401.12345v2},
+}
+@misc{from_pdf_url,
+  title = {Preprint via PDF URL},
+  author = {Smith, Alex},
+  year = 2024,
+  url = {https://www.arxiv.org/pdf/2402.00001v3.pdf},
+}
+@misc{from_html_url,
+  title = {Preprint via HTML URL},
+  author = {Lee, Pat},
+  year = 2024,
+  url = {https://export.arxiv.org/html/2403.54321},
+}
+@misc{from_arxiv_doi,
+  title = {Preprint via ArXiv DOI},
+  author = {Kim, Jo},
+  year = 2024,
+  doi = {https://doi.org/10.48550/arXiv.2404.99999},
+  url = {https://example.org/landing},
+}
+@misc{doi_beats_url,
+  title = {DOI Precedence Over URL},
+  author = {Ng, Sam},
+  year = 2024,
+  doi = {10.48550/ARXIV.2405.11111v1},
+  url = {https://arxiv.org/abs/2405.22222v4},
+}
+@misc{eprint_beats_fallback,
+  title = {Eprint Precedence Over Fallback},
+  author = {Wu, Kai},
+  year = 2024,
+  archivePrefix = {arXiv},
+  eprint = {2406.00001v2},
+  doi = {10.48550/arXiv.2406.99999},
+  url = {https://arxiv.org/abs/2406.88888},
+}
+@misc{non_arxiv_doi_and_url,
+  title = {Regular Web Resource},
+  author = {Team, Web},
+  year = 2024,
+  doi = {10.1145/12345.67890},
+  url = {https://example.org/abs/2401.12345},
+}
+@misc{spoofed_host,
+  title = {Lookalike Host},
+  author = {Team, Other},
+  year = 2024,
+  url = {https://notarxiv.org/abs/2401.12345},
+}
+"#;
+        std::fs::write(&bib_path, bib).unwrap();
+
+        let opts = InitOptions {
+            root: root.clone(),
+            config_path: root.join("research.toml"),
+            registry_path: root.join("references.jsonl"),
+            bib: Some(bib_path),
+            sources: None,
+            paths: Vec::new(),
+            depth: None,
+            force: true,
+            update_registry: false,
+        };
+        let report = init_project(&opts).unwrap();
+        assert_eq!(report.from_bib, 8);
+
+        let content = std::fs::read_to_string(&opts.registry_path).unwrap();
+        let records: HashMap<String, Value> = content
+            .lines()
+            .map(|line| {
+                let v: Value = serde_json::from_str(line).unwrap();
+                (v["key"].as_str().unwrap().to_string(), v)
+            })
+            .collect();
+
+        let abs = &records["from_abs_url"];
+        assert_eq!(abs["type"], "paper");
+        assert_eq!(abs["ids"]["arxiv"], "2401.12345");
+        assert_eq!(abs["version"], "v2");
+        assert_eq!(abs["ids"]["url"], "https://arxiv.org/abs/2401.12345v2");
+
+        let pdf = &records["from_pdf_url"];
+        assert_eq!(pdf["type"], "paper");
+        assert_eq!(pdf["ids"]["arxiv"], "2402.00001");
+        assert_eq!(pdf["version"], "v3");
+        assert_eq!(
+            pdf["ids"]["url"],
+            "https://www.arxiv.org/pdf/2402.00001v3.pdf"
+        );
+
+        let html = &records["from_html_url"];
+        assert_eq!(html["type"], "paper");
+        assert_eq!(html["ids"]["arxiv"], "2403.54321");
+        assert!(html.get("version").is_none());
+        assert_eq!(
+            html["ids"]["url"],
+            "https://export.arxiv.org/html/2403.54321"
+        );
+
+        let doi = &records["from_arxiv_doi"];
+        assert_eq!(doi["type"], "paper");
+        assert_eq!(doi["ids"]["arxiv"], "2404.99999");
+        assert!(doi.get("version").is_none());
+        assert_eq!(doi["ids"]["doi"], "10.48550/arXiv.2404.99999");
+        assert_eq!(doi["ids"]["url"], "https://example.org/landing");
+
+        let doi_prec = &records["doi_beats_url"];
+        assert_eq!(doi_prec["type"], "paper");
+        assert_eq!(doi_prec["ids"]["arxiv"], "2405.11111");
+        assert_eq!(doi_prec["version"], "v1");
+        assert_eq!(doi_prec["ids"]["doi"], "10.48550/ARXIV.2405.11111v1");
+        assert_eq!(doi_prec["ids"]["url"], "https://arxiv.org/abs/2405.22222v4");
+
+        let eprint_prec = &records["eprint_beats_fallback"];
+        assert_eq!(eprint_prec["type"], "paper");
+        assert_eq!(eprint_prec["ids"]["arxiv"], "2406.00001");
+        assert_eq!(eprint_prec["version"], "v2");
+        assert_eq!(eprint_prec["ids"]["doi"], "10.48550/arXiv.2406.99999");
+        assert_eq!(
+            eprint_prec["ids"]["url"],
+            "https://arxiv.org/abs/2406.88888"
+        );
+
+        let non_arxiv = &records["non_arxiv_doi_and_url"];
+        assert_eq!(non_arxiv["type"], "web");
+        assert!(non_arxiv["ids"].get("arxiv").is_none());
+        assert!(non_arxiv.get("version").is_none());
+        assert_eq!(non_arxiv["ids"]["doi"], "10.1145/12345.67890");
+        assert_eq!(
+            non_arxiv["ids"]["url"],
+            "https://example.org/abs/2401.12345"
+        );
+
+        let spoofed = &records["spoofed_host"];
+        assert_eq!(spoofed["type"], "web");
+        assert!(spoofed["ids"].get("arxiv").is_none());
+        assert!(spoofed.get("version").is_none());
+        assert_eq!(spoofed["ids"]["url"], "https://notarxiv.org/abs/2401.12345");
 
         let _ = std::fs::remove_dir_all(&root);
     }

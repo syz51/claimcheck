@@ -5,7 +5,7 @@
 //! is OpenCC's `TSCharacters.txt` (see `data/opencc/README.md`): each
 //! traditional character with its simplified forms.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::normalize;
@@ -34,6 +34,39 @@ static SIMPLIFIED: LazyLock<HashMap<char, Vec<char>>> = LazyLock::new(|| {
         })
         .collect()
 });
+
+static FOLD: LazyLock<HashMap<char, char>> = LazyLock::new(|| {
+    let first: HashMap<char, char> = SIMPLIFIED
+        .iter()
+        .filter_map(|(&k, forms)| forms.first().copied().map(|v| (k, v)))
+        .collect();
+    let mut out = HashMap::with_capacity(first.len());
+    for &k in first.keys() {
+        let mut cur = k;
+        let mut seen = HashSet::new();
+        seen.insert(cur);
+        while let Some(&next) = first.get(&cur) {
+            if !seen.insert(next) {
+                break;
+            }
+            cur = next;
+        }
+        if cur != k {
+            out.insert(k, cur);
+        }
+    }
+    out
+});
+
+/// The simplified form of a traditional Chinese character for search folding,
+/// or `c` itself when the OpenCC table lists no simpler form.
+///
+/// Each character picks the first differing simplified form in
+/// `TSCharacters.txt` and follows chains to their end so folding is
+/// idempotent for search indexing (shared with `research-factory`'s `lab`).
+pub fn fold(c: char) -> char {
+    FOLD.get(&c).copied().unwrap_or(c)
+}
 
 /// The script of a character of a quotation, against the source character.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,5 +115,24 @@ mod tests {
         assert_eq!(script_of('爲', '為'), None);
         assert_eq!(script_of('悦', '說'), None);
         assert_eq!(script_of('a', 'b'), None);
+    }
+
+    #[test]
+    fn fold_matches_opencc_chains() {
+        assert_eq!(FOLD.len(), 4148);
+        assert_eq!(fold('學'), '学');
+        assert_eq!(fold('乾'), '干');
+        assert_eq!(fold('發'), '发');
+        assert_eq!(fold('髮'), '发');
+        assert_eq!(fold('学'), '学');
+        assert_eq!(fold('a'), 'a');
+        for (&k, &v) in FOLD.iter() {
+            assert_ne!(k, v);
+            assert_eq!(
+                fold(v),
+                v,
+                "fold should follow chains to fixed point for {k}"
+            );
+        }
     }
 }

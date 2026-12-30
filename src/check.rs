@@ -14,7 +14,7 @@ use crate::normalize::{self, NChar};
 use crate::numbers::{self, NearMatch, NumTok};
 use crate::registry::{Depth, Registry};
 use crate::script;
-use crate::source::{IndexedText, TextEntry, hex};
+use crate::source::{IndexedText, RecordedHash, TextEntry, hex};
 
 /// A registry entry's verified abstract, indexed at most once per run.
 struct AbstractEntry {
@@ -61,17 +61,27 @@ impl Project {
     pub fn new(cfg: Config, registry: Registry) -> Project {
         let mut texts: Vec<TextEntry> = Vec::new();
         let mut by_path: HashMap<std::path::PathBuf, usize> = HashMap::new();
+        let root_resolved = crate::resolve(&cfg.root);
         let mut ref_texts = Vec::with_capacity(registry.refs.len());
         for r in &registry.refs {
             let mut ids = Vec::new();
             for t in &r.texts {
                 let abs = cfg.root.join(&t.path);
-                let id = *by_path.entry(abs.clone()).or_insert_with(|| {
-                    texts.push(TextEntry::new(abs, t.path.clone(), t.sha256.clone()));
+                let resolved = crate::resolve(&abs);
+                let id = *by_path.entry(resolved.clone()).or_insert_with(|| {
+                    let display = resolved
+                        .strip_prefix(&root_resolved)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| t.path.clone());
+                    texts.push(TextEntry::new(resolved, display, None));
                     texts.len() - 1
                 });
-                if !texts[id].keys.contains(&r.key) {
-                    texts[id].keys.push(r.key.clone());
+                let entry = &mut texts[id];
+                if let Some(sha) = &t.sha256 {
+                    entry.record_hash(r.key.clone(), r.line, sha.clone());
+                }
+                if !entry.keys.contains(&r.key) {
+                    entry.keys.push(r.key.clone());
                 }
                 if !ids.contains(&id) {
                     ids.push(id);
@@ -162,10 +172,74 @@ impl Project {
         Some((entry, entry.get()))
     }
 
-    /// Findings about the registry's text files, for files this run needed.
+    /// Findings about the registry's text files: conflicting SHA-256 values
+    /// across registry entries, and load/hash issues for files this run needed.
     pub fn text_findings(&self, order: usize) -> Vec<Finding> {
         let mut out = Vec::new();
-        for e in &self.texts {
+        for (idx, e) in self.texts.iter().enumerate() {
+            let conflict = e.has_hash_conflict();
+            if conflict {
+                let mut entries: Vec<&RecordedHash> = e.recorded_hashes.iter().collect();
+                entries.sort_by(|a, b| {
+                    a.key
+                        .cmp(&b.key)
+                        .then_with(|| {
+                            a.sha256
+                                .to_ascii_lowercase()
+                                .cmp(&b.sha256.to_ascii_lowercase())
+                        })
+                        .then_with(|| a.line.cmp(&b.line))
+                });
+                let mut refs: Vec<&str> = Vec::new();
+                for h in &entries {
+                    if !refs.contains(&h.key.as_str()) {
+                        refs.push(&h.key);
+                    }
+                }
+                let mut data = Map::new();
+                data.insert("path".into(), json!(e.display));
+                data.insert("references".into(), json!(refs));
+                data.insert("conflict".into(), json!(true));
+                data.insert(
+                    "recorded".into(),
+                    json!(
+                        entries
+                            .iter()
+                            .map(|h| json!({"reference": h.key, "sha256": h.sha256}))
+                            .collect::<Vec<_>>()
+                    ),
+                );
+                let mut by_line: Vec<usize> = entries.iter().map(|h| h.line).collect();
+                by_line.sort_unstable();
+                by_line.dedup();
+                let evidence = by_line
+                    .into_iter()
+                    .map(|line| Evidence {
+                        path: self.registry.display.clone(),
+                        locator: format!("line {line}"),
+                    })
+                    .collect();
+                let detail: Vec<String> = entries
+                    .iter()
+                    .map(|h| format!("reference {} ({})", h.key, h.sha256))
+                    .collect();
+                let msg = format!(
+                    "text file {} has conflicting SHA-256 values recorded in the registry: {}",
+                    e.display,
+                    detail.join(", ")
+                );
+                push(
+                    &self.cfg,
+                    &mut out,
+                    Rule::SourceTextChanged,
+                    Severity::Error,
+                    e.display.clone(),
+                    msg,
+                    evidence,
+                    data,
+                    (order, idx),
+                );
+            }
             let Some(loaded) = e.loaded() else { continue };
             let key = e.keys.first().cloned().unwrap_or_default();
             let mut data = Map::new();
@@ -188,10 +262,10 @@ impl Project {
                     msg,
                     evidence.clone(),
                     data.clone(),
-                    (order, 0),
+                    (order, idx),
                 );
             }
-            if let Some((want, got)) = &loaded.hash_mismatch {
+            if !conflict && let Some((want, got)) = &loaded.hash_mismatch {
                 data.insert("expected".into(), json!(want));
                 data.insert("actual".into(), json!(got));
                 let msg = format!(
@@ -207,7 +281,7 @@ impl Project {
                     msg,
                     evidence,
                     data,
-                    (order, 0),
+                    (order, idx),
                 );
             }
         }
@@ -905,8 +979,13 @@ impl<'a> Ctx<'a> {
                 data.insert("survivors".into(), Value::Object(survivors));
             }
             data.insert("changed_text".into(), json!([entry.display]));
+            let reason = if entry.has_hash_conflict() {
+                "has conflicting SHA-256 values recorded in the registry"
+            } else {
+                "does not match the SHA-256 recorded in the registry"
+            };
             let msg = format!(
-                "quotation is unverified: it occurs only in text file {} of reference {key}, which does not match the SHA-256 recorded in the registry",
+                "quotation is unverified: it occurs only in text file {} of reference {key}, which {reason}",
                 entry.display
             );
             let evidence = vec![Evidence {
@@ -1209,6 +1288,8 @@ impl<'a> Ctx<'a> {
         // and those texts' paths.
         let mut changed_nums: Vec<&str> = Vec::new();
         let mut changed_paths: Vec<&str> = Vec::new();
+        let mut changed_conflict = false;
+        let mut changed_mismatch = false;
         enum NearSource<'b> {
             Text(&'b TextEntry, usize),
             Abstract(&'b AbstractEntry),
@@ -1240,14 +1321,20 @@ impl<'a> Ctx<'a> {
                     })
                 });
             if near.is_none() {
-                let in_changed: Vec<&str> = texts
+                let in_changed: Vec<&TextEntry> = texts
                     .iter()
                     .filter(|(_, e, t)| e.changed() && (exact(t) || near_in(t).is_some()))
-                    .map(|(_, e, _)| e.display.as_str())
+                    .map(|(_, e, _)| *e)
                     .collect();
                 if !in_changed.is_empty() {
                     changed_nums.push(&n.shown);
-                    for p in in_changed {
+                    for e in in_changed {
+                        if e.has_hash_conflict() {
+                            changed_conflict = true;
+                        } else {
+                            changed_mismatch = true;
+                        }
+                        let p = e.display.as_str();
                         if !changed_paths.contains(&p) {
                             changed_paths.push(p);
                         }
@@ -1384,18 +1471,31 @@ impl<'a> Ctx<'a> {
             if !survivors.is_empty() {
                 data.insert("survivors".into(), Value::Object(survivors.clone()));
             }
+            let singular = changed_paths.len() == 1;
+            let reason = match (changed_conflict, changed_mismatch) {
+                (true, false) => {
+                    if singular {
+                        "has conflicting SHA-256 values recorded in the registry"
+                    } else {
+                        "have conflicting SHA-256 values recorded in the registry"
+                    }
+                }
+                (false, _) => {
+                    if singular {
+                        "does not match the SHA-256 recorded in the registry"
+                    } else {
+                        "do not match the SHA-256 recorded in the registry"
+                    }
+                }
+                (true, true) => "do not match a single SHA-256 recorded in the registry",
+            };
             let msg = format!(
-                "numbers {} are unverified: they occur only in {}, which {} not match the SHA-256 recorded in the registry",
+                "numbers {} are unverified: they occur only in {}, which {reason}",
                 changed_nums.join(", "),
                 match changed_paths.as_slice() {
                     [one] => format!("text file {one}"),
                     many => format!("text files {}", many.join(", ")),
                 },
-                if changed_paths.len() == 1 {
-                    "does"
-                } else {
-                    "do"
-                }
             );
             let evidence = changed_paths
                 .iter()

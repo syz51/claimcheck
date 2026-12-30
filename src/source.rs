@@ -401,11 +401,21 @@ pub struct Loaded {
     pub hash_mismatch: Option<(String, String)>,
 }
 
+/// One registry entry's recorded SHA-256 for a [`TextEntry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedHash {
+    pub key: String,
+    pub line: usize,
+    pub sha256: String,
+}
+
 pub struct TextEntry {
     pub abs: PathBuf,
     /// Path as shown in findings (relative to the project root when inside it).
     pub display: String,
     pub sha256: Option<String>,
+    /// Every non-null SHA-256 recorded for this path in the registry.
+    pub recorded_hashes: Vec<RecordedHash>,
     /// Keys of the references listing this file.
     pub keys: Vec<String>,
     cell: OnceLock<Loaded>,
@@ -417,9 +427,37 @@ impl TextEntry {
             abs,
             display,
             sha256,
+            recorded_hashes: Vec::new(),
             keys: Vec::new(),
             cell: OnceLock::new(),
         }
+    }
+
+    /// Records a non-null SHA-256 from one registry entry for this path.
+    pub fn record_hash(&mut self, key: String, line: usize, sha256: String) {
+        if self.sha256.is_none() {
+            self.sha256 = Some(sha256.clone());
+        }
+        if !self
+            .recorded_hashes
+            .iter()
+            .any(|h| h.key == key && h.line == line && h.sha256.eq_ignore_ascii_case(&sha256))
+        {
+            self.recorded_hashes
+                .push(RecordedHash { key, line, sha256 });
+        }
+    }
+
+    /// Whether the registry records two or more distinct SHA-256 values
+    /// (compared ASCII case-insensitively) for this path.
+    pub fn has_hash_conflict(&self) -> bool {
+        let Some(first) = self.recorded_hashes.first() else {
+            return false;
+        };
+        self.recorded_hashes
+            .iter()
+            .skip(1)
+            .any(|h| !h.sha256.eq_ignore_ascii_case(&first.sha256))
     }
 
     /// Loads and indexes the file on first use; later calls share the result.
@@ -448,10 +486,11 @@ impl TextEntry {
         })
     }
 
-    /// The file differs from the registry's SHA-256. A match in it is not
-    /// evidence: quotations and numbers found only there are unverified.
+    /// The file differs from the registry's SHA-256, or the registry records
+    /// conflicting SHA-256 values for it. A match in it is not evidence:
+    /// quotations and numbers found only there are unverified.
     pub fn changed(&self) -> bool {
-        self.get().hash_mismatch.is_some()
+        self.has_hash_conflict() || self.get().hash_mismatch.is_some()
     }
 
     /// The load result if the file was needed during this run.

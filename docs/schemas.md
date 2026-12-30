@@ -31,7 +31,7 @@ With `--format jsonl`, `claimcheck check` emits one `rf.finding/1` JSON object p
  "at":"2026-01-01T00:00:00Z"}
 ```
 
-`subject` is `path:line`, with the path relative to the project root. Registry-level findings such as `source-text-changed` use the reference key. `evidence` points into source texts. `data` carries rule-specific fields such as `quote`, `similarity`, `best_match`, `sentence`, `kinds`, `near_citation`, `required`, and `paragraph_key`.
+`subject` is `path:line`, with the path relative to the project root. Registry-level findings such as `source-text-changed` use the reference key (or the shared text path when conflicting SHA-256 values are recorded for one path). `evidence` points into source texts or the registry. `data` carries rule-specific fields such as `quote`, `similarity`, `best_match`, `sentence`, `kinds`, `near_citation`, `required`, and `paragraph_key`.
 
 In the default `--format text` mode, each finding is printed as `file:line: severity[rule] message`, followed by indented evidence lines (`--> path:line` for pure line locators such as registry references, or `--> path (locator)`) and (when present) `quote:` and `match:` lines with word-boundary excerpts of about `excerpt_chars` (default `200`) characters. On interactive TTYs (when `NO_COLOR` is unset, or with `--color always`), differing token spans between `quote:` and `match:` are highlighted in bold red and bold green.
 

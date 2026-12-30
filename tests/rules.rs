@@ -753,6 +753,169 @@ fn unchanged_text_of_another_reference_verifies() {
 }
 
 #[test]
+fn conflicting_sha256_for_shared_path_errors_in_either_order() {
+    let good: String = Sha256::digest(SOURCE.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut r1 = reference("1", Some("full"), &["texts/shared.txt"]);
+    r1["texts"][0]["sha256"] = json!(good);
+    let mut r2 = reference("2", Some("full"), &["texts/shared.txt"]);
+    r2["texts"][0]["sha256"] = json!("00");
+
+    let mut conflict_findings = Vec::new();
+    for refs in [&[r1.clone(), r2.clone()][..], &[r2.clone(), r1.clone()][..]] {
+        let fx = Fixture::new(refs, &[("texts/shared.txt", SOURCE)], "");
+        // Conflict is reported even before any document loads the file.
+        let unloaded = fx.project.text_findings(1);
+        assert_eq!(
+            rules(&unloaded),
+            [(Rule::SourceTextChanged, Severity::Error)]
+        );
+
+        let (f, stats) = check_document(
+            &fx.project,
+            "doc.md",
+            "“financial evidence retrieval for annual reports” [1].\n\nIt reaches 12.3 % accuracy [1].\n".into(),
+            0,
+        );
+        assert_eq!(
+            rules(&f),
+            [
+                (Rule::SourceTextChanged, Severity::Warn),
+                (Rule::SourceTextChanged, Severity::Warn),
+            ]
+        );
+        assert!(
+            f[0].message.contains("conflicting SHA-256"),
+            "{}",
+            f[0].message
+        );
+        assert!(
+            f[1].message.contains("conflicting SHA-256"),
+            "{}",
+            f[1].message
+        );
+        assert_eq!((stats.quotes_supported, stats.numbers_found), (0, 0));
+
+        let tf = fx.project.text_findings(1);
+        assert_eq!(rules(&tf), [(Rule::SourceTextChanged, Severity::Error)]);
+        assert_eq!(tf[0].subject, "texts/shared.txt");
+        assert_eq!(tf[0].data["conflict"], json!(true));
+        assert_eq!(tf[0].data["path"], json!("texts/shared.txt"));
+        assert_eq!(tf[0].data["references"], json!(["1", "2"]));
+        assert_eq!(
+            tf[0].data["recorded"],
+            json!([
+                {"reference": "1", "sha256": good},
+                {"reference": "2", "sha256": "00"},
+            ])
+        );
+        assert_eq!(tf[0].evidence.len(), 2);
+        assert_eq!(tf[0].evidence[0].path, "references.jsonl");
+        assert_eq!(tf[0].evidence[0].locator, "line 1");
+        assert_eq!(tf[0].evidence[1].locator, "line 2");
+        conflict_findings.push(tf[0].clone());
+    }
+    assert_eq!(conflict_findings[0].subject, conflict_findings[1].subject);
+    assert_eq!(conflict_findings[0].message, conflict_findings[1].message);
+    assert_eq!(conflict_findings[0].data, conflict_findings[1].data);
+
+    // Normalized path aliases (e.g. "./texts/shared.txt") also trigger the conflict.
+    let mut r2_alias = r2.clone();
+    r2_alias["texts"][0]["path"] = json!("./texts/shared.txt");
+    let fx_alias = Fixture::new(&[r1.clone(), r2_alias], &[("texts/shared.txt", SOURCE)], "");
+    let tf_alias = fx_alias.project.text_findings(1);
+    assert_eq!(
+        rules(&tf_alias),
+        [(Rule::SourceTextChanged, Severity::Error)]
+    );
+    assert_eq!(tf_alias[0].subject, "texts/shared.txt");
+
+    // End-to-end CLI returns exit code 1 in both registry orders.
+    for refs in [&[r1.clone(), r2.clone()][..], &[r2, r1][..]] {
+        let reg = refs
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let root = temp_project(&[
+            (
+                "research.toml",
+                "[project]\nname = \"t\"\n\n[claimcheck]\npaths = [\"docs\"]\n",
+            ),
+            ("references.jsonl", &format!("{reg}\n")),
+            ("texts/shared.txt", SOURCE),
+            (
+                "docs/ok.md",
+                "“financial evidence retrieval for annual reports” [1].\n",
+            ),
+        ]);
+        let out = Command::new(env!("CARGO_BIN_EXE_claimcheck"))
+            .args(["check", "--config"])
+            .arg(root.join("research.toml"))
+            .output()
+            .expect("run claimcheck");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        assert!(
+            stdout.contains("texts/shared.txt: error[source-text-changed]"),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn shared_path_with_same_sha256_gets_no_new_finding() {
+    let lower: String = Sha256::digest(SOURCE.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let upper = lower.to_ascii_uppercase();
+    let mut r1 = reference("1", Some("full"), &["texts/shared.txt"]);
+    r1["texts"][0]["sha256"] = json!(lower);
+    let mut r2 = reference("2", Some("full"), &["texts/shared.txt"]);
+    r2["texts"][0]["sha256"] = json!(upper);
+
+    let fx = Fixture::new(&[r1, r2], &[("texts/shared.txt", SOURCE)], "");
+    let (f, stats) = check_document(
+        &fx.project,
+        "doc.md",
+        "“financial evidence retrieval for annual reports” [1].\n\nIt reaches 12.3 % accuracy [2].\n".into(),
+        0,
+    );
+    assert!(f.is_empty(), "{f:?}");
+    assert_eq!((stats.quotes_supported, stats.numbers_found), (1, 1));
+    assert!(fx.project.text_findings(1).is_empty());
+
+    // One null sha256 and one wrong sha256: no conflict error, and the wrong
+    // hash is still checked regardless of registry order.
+    let r_null = reference("1", Some("full"), &["texts/shared.txt"]);
+    let mut r_bad = reference("2", Some("full"), &["texts/shared.txt"]);
+    r_bad["texts"][0]["sha256"] = json!("00");
+    for refs in [&[r_null.clone(), r_bad.clone()][..], &[r_bad, r_null][..]] {
+        let fx = Fixture::new(refs, &[("texts/shared.txt", SOURCE)], "");
+        let (f, stats) = check_document(
+            &fx.project,
+            "doc.md",
+            "“financial evidence retrieval for annual reports” [1].\n".into(),
+            0,
+        );
+        assert_eq!(rules(&f), [(Rule::SourceTextChanged, Severity::Warn)]);
+        assert_eq!(stats.quotes_supported, 0);
+        assert_eq!(
+            rules(&fx.project.text_findings(1)),
+            [(Rule::SourceTextChanged, Severity::Warn)]
+        );
+    }
+}
+
+#[test]
 fn severity_overrides() {
     let fx = Fixture::new(
         &[reference("1", Some("full"), &[])],

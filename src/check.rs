@@ -42,6 +42,13 @@ impl AbstractEntry {
     }
 }
 
+/// A registry conflict where multiple entries name the same source text path
+/// with different recorded SHA-256 hashes.
+struct ShaConflict {
+    display: String,
+    entries: Vec<(String, String)>,
+}
+
 /// Registry, configuration and the shared source-text cache for one run.
 pub struct Project {
     pub cfg: Config,
@@ -55,21 +62,38 @@ pub struct Project {
     /// Resolved `source.path` → the survivor of the only entry that names
     /// the file; `None` when several entries name it or the chain is broken.
     notes: HashMap<std::path::PathBuf, Option<usize>>,
+    /// Shared source text paths whose registry entries disagree on `sha256`.
+    sha_conflicts: Vec<ShaConflict>,
 }
 
 impl Project {
     pub fn new(cfg: Config, registry: Registry) -> Project {
         let mut texts: Vec<TextEntry> = Vec::new();
-        let mut by_path: HashMap<std::path::PathBuf, usize> = HashMap::new();
+        let mut by_path_sha: HashMap<(std::path::PathBuf, Option<String>), usize> = HashMap::new();
+        let mut path_hashes: HashMap<std::path::PathBuf, (String, Vec<(String, String)>)> =
+            HashMap::new();
+        let mut path_order: Vec<std::path::PathBuf> = Vec::new();
         let mut ref_texts = Vec::with_capacity(registry.refs.len());
         for r in &registry.refs {
             let mut ids = Vec::new();
             for t in &r.texts {
                 let abs = cfg.root.join(&t.path);
-                let id = *by_path.entry(abs.clone()).or_insert_with(|| {
-                    texts.push(TextEntry::new(abs, t.path.clone(), t.sha256.clone()));
-                    texts.len() - 1
-                });
+                let resolved = crate::resolve(&abs);
+                if let Some(sha) = &t.sha256 {
+                    let entry = path_hashes.entry(resolved.clone()).or_insert_with(|| {
+                        path_order.push(resolved.clone());
+                        (t.path.clone(), Vec::new())
+                    });
+                    if !entry.1.iter().any(|(k, s)| k == &r.key && s == sha) {
+                        entry.1.push((r.key.clone(), sha.clone()));
+                    }
+                }
+                let id = *by_path_sha
+                    .entry((resolved, t.sha256.clone()))
+                    .or_insert_with(|| {
+                        texts.push(TextEntry::new(abs, t.path.clone(), t.sha256.clone()));
+                        texts.len() - 1
+                    });
                 if !texts[id].keys.contains(&r.key) {
                     texts[id].keys.push(r.key.clone());
                 }
@@ -78,6 +102,15 @@ impl Project {
                 }
             }
             ref_texts.push(ids);
+        }
+        let mut sha_conflicts = Vec::new();
+        for resolved in path_order {
+            if let Some((display, entries)) = path_hashes.remove(&resolved) {
+                let distinct: BTreeSet<&str> = entries.iter().map(|(_, s)| s.as_str()).collect();
+                if distinct.len() > 1 {
+                    sha_conflicts.push(ShaConflict { display, entries });
+                }
+            }
         }
         let ref_abstracts = registry
             .refs
@@ -116,6 +149,7 @@ impl Project {
             ref_texts,
             ref_abstracts,
             notes,
+            sha_conflicts,
         }
     }
 
@@ -210,6 +244,34 @@ impl Project {
                     (order, 0),
                 );
             }
+        }
+        for (idx, c) in self.sha_conflicts.iter().enumerate() {
+            let refs: Vec<&str> = c.entries.iter().map(|(k, _)| k.as_str()).collect();
+            let hashes: Vec<&str> = c.entries.iter().map(|(_, s)| s.as_str()).collect();
+            let key = refs.first().copied().unwrap_or_default().to_string();
+            let mut data = Map::new();
+            data.insert("conflict".into(), json!(true));
+            data.insert("references".into(), json!(refs));
+            data.insert("sha256".into(), json!(hashes));
+            let msg = format!(
+                "text file {} is recorded with conflicting SHA-256 values across references {}",
+                c.display,
+                refs.join(", ")
+            );
+            push(
+                &self.cfg,
+                &mut out,
+                Rule::SourceTextChanged,
+                Severity::Error,
+                key,
+                msg,
+                vec![Evidence {
+                    path: c.display.clone(),
+                    locator: "file".into(),
+                }],
+                data,
+                (order, idx + 1),
+            );
         }
         out
     }

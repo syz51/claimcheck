@@ -3727,3 +3727,52 @@ fn bracketed_year_resolves_when_in_registry_and_honors_config() {
         .collect();
     assert_eq!(unresolved, ["1835", "2025"]);
 }
+
+#[test]
+fn shared_text_path_conflicting_sha256_reports_error_in_either_order() {
+    let body = "Our method reaches 42% accuracy.\n";
+    let good_sha: String = Sha256::digest(body.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let bad_sha = "0".repeat(64);
+    let make_ref = |key: &str, sha: &str| {
+        json!({
+            "schema": "rf.reference/1",
+            "key": key,
+            "type": "paper",
+            "title": format!("Shared Text Paper {key}"),
+            "authors": ["Ada Example"],
+            "year": 2025,
+            "depth": "full",
+            "texts": [{"path": "texts/shared.txt", "sha256": sha, "origin": null}],
+            "duplicate_of": null,
+        })
+    };
+
+    for refs in [
+        [make_ref("1", &good_sha), make_ref("2", &bad_sha)],
+        [make_ref("2", &bad_sha), make_ref("1", &good_sha)],
+    ] {
+        let fx = Fixture::new(&refs, &[("texts/shared.txt", body)], "");
+        let doc = fx.project.cfg.root.join("doc.md");
+        std::fs::write(&doc, "Accuracy is 42% [1] and 42% [2].\n").unwrap();
+        let (f, _) = claimcheck::run(&fx.project, &[doc]).unwrap();
+        let conflict = f
+            .iter()
+            .find(|x| x.rule == Rule::SourceTextChanged && x.severity == Severity::Error);
+        assert!(conflict.is_some(), "expected conflict error, got: {f:#?}");
+        assert_eq!(conflict.unwrap().data["conflict"], json!(true));
+    }
+
+    // Same path with identical sha256 produces no conflict finding.
+    let fx_same = Fixture::new(
+        &[make_ref("1", &good_sha), make_ref("2", &good_sha)],
+        &[("texts/shared.txt", body)],
+        "",
+    );
+    let doc = fx_same.project.cfg.root.join("doc.md");
+    std::fs::write(&doc, "Accuracy is 42% [1] and 42% [2].\n").unwrap();
+    let (f, _) = claimcheck::run(&fx_same.project, &[doc]).unwrap();
+    assert!(f.is_empty(), "expected no findings, got: {f:#?}");
+}

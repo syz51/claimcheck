@@ -2,6 +2,13 @@
 
 Notable changes to `claimcheck`, in reverse chronological order.
 
+## 0.17.2 — 2026-12-31
+
+- Map BibTeX/BibLaTeX entry types in `claimcheck init` onto the valid `rf.reference/1` `type` vocabulary (`paper`, `dataset`, `software`, `web`, `standard`, `other`) (`#36`).
+- Extract BibTeX venues (`journal`/`journaltitle`/`booktitle`), `doi`/`arxiv`/`url` identifiers (with arXiv `version`), and classify arXiv `@misc` preprints as `paper` in `claimcheck init` (`#37`), falling back to BibTeX `url` and `10.48550/arXiv.*` `doi` fields for arXiv IDs (`#38`).
+- Refuse shared source text paths with conflicting non-null `sha256` hashes across registry entries via an order-independent `source-text-changed` error (`data.conflict = true`), and adopt a later entry's `sha256` when an earlier entry omits it (`#40`).
+- Export `claimcheck::script::fold(char) -> char` backed by OpenCC `TSCharacters.txt`, set `publish = false` in `Cargo.toml`, and SHA-pin `.github/workflows/ci.yml` actions with `rustup`, `persist-credentials: false`, and `timeout-minutes: 30` (`#41`).
+
 ## 0.17.1 — 2026-12-29
 
 - Ignore plain bracketed four-digit catalogue years and ascending year ranges (e.g. `[1835]`, `[1573-1620]`) absent from the registry via `[claimcheck.citations]` `exclude_years` (default `true`), `year_min` (default `1000`), and `year_max` (default `2100`), while keeping registry keys, out-of-range numbers, reversed ranges, explicit reference links, Pandoc keys, and locator citations checked (`#33`).

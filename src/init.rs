@@ -3,7 +3,11 @@
 //! text directory.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -279,7 +283,7 @@ pub fn init_project(opts: &InitOptions) -> Result<InitReport, Error> {
             Error::new(format!("cannot create directory {}: {e}", parent.display()))
         })?;
     }
-    std::fs::write(&opts.registry_path, &jsonl).map_err(|e| {
+    write_atomically(&opts.registry_path, jsonl.as_bytes()).map_err(|e| {
         Error::new(format!(
             "cannot write registry {}: {e}",
             opts.registry_path.display()
@@ -296,7 +300,7 @@ pub fn init_project(opts: &InitOptions) -> Result<InitReport, Error> {
                 Error::new(format!("cannot create directory {}: {e}", parent.display()))
             })?;
         }
-        std::fs::write(&opts.config_path, &toml_text).map_err(|e| {
+        write_atomically(&opts.config_path, toml_text.as_bytes()).map_err(|e| {
             Error::new(format!(
                 "cannot write config {}: {e}",
                 opts.config_path.display()
@@ -316,6 +320,68 @@ pub fn init_project(opts: &InitOptions) -> Result<InitReport, Error> {
         skipped_non_text,
         skipped_pdfs,
     })
+}
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StagingGuard(Option<PathBuf>);
+
+impl StagingGuard {
+    fn defuse(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Writes `bytes` to `path` via a per-process unique sibling staging file
+/// (`.{name}.{pid}.{seq}.tmp`), syncing before atomic rename and cleaning up
+/// the staging file on any write, sync, or rename error.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| Error::new("path has no file name"))?;
+    let pid = std::process::id();
+
+    let (tmp_path, mut file) = {
+        let mut attempts = 0u32;
+        loop {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = OsString::from(".");
+            tmp_name.push(file_name);
+            tmp_name.push(format!(".{pid}.{seq}.tmp"));
+            let candidate = parent.join(tmp_name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => break (candidate, file),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 128 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(Error::new(e.to_string())),
+            }
+        }
+    };
+
+    let mut guard = StagingGuard(Some(tmp_path.clone()));
+    let write_res = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    write_res.map_err(|e| Error::new(e.to_string()))?;
+    std::fs::rename(&tmp_path, path).map_err(|e| Error::new(e.to_string()))?;
+    guard.defuse();
+    Ok(())
 }
 
 fn render_config(opts: &InitOptions) -> String {
@@ -2215,6 +2281,213 @@ mod tests {
         assert!(spoofed["ids"].get("arxiv").is_none());
         assert!(spoofed.get("version").is_none());
         assert_eq!(spoofed["ids"]["url"], "https://notarxiv.org/abs/2401.12345");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn tmp_files_in(dir: &Path) -> Vec<String> {
+        let mut out: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name().to_string_lossy().into_owned();
+                name.ends_with(".tmp").then_some(name)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn init_project_atomic_writes_leave_no_tmp_files_across_modes() {
+        let root = std::env::temp_dir().join(format!(
+            "claimcheck-init-atomic-modes-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let bib_path = root.join("refs.bib");
+        std::fs::write(
+            &bib_path,
+            "@article{first2025, title={First Paper}, author={Ada Lovelace}, year=2025}\n",
+        )
+        .unwrap();
+
+        let config_path = root.join("research.toml");
+        let registry_path = root.join("references.jsonl");
+
+        // 1. Normal init
+        let opts = InitOptions {
+            root: root.clone(),
+            config_path: config_path.clone(),
+            registry_path: registry_path.clone(),
+            bib: Some(bib_path.clone()),
+            sources: None,
+            paths: Vec::new(),
+            depth: None,
+            force: false,
+            update_registry: false,
+        };
+        let report = init_project(&opts).unwrap();
+        assert!(report.config_written);
+        assert_eq!(report.from_bib, 1);
+        assert!(tmp_files_in(&root).is_empty(), "leftover tmp files");
+
+        // 2. --update-registry overwrites only references.jsonl and leaves no .tmp files
+        let custom_config = format!(
+            "{}\n# custom comment\n",
+            std::fs::read_to_string(&config_path).unwrap()
+        );
+        std::fs::write(&config_path, &custom_config).unwrap();
+        std::fs::write(
+            &bib_path,
+            concat!(
+                "@article{first2025, title={First Paper}, author={Ada Lovelace}, year=2025}\n",
+                "@article{second2026, title={Second Paper}, author={Grace Hopper}, year=2026}\n",
+            ),
+        )
+        .unwrap();
+        let update_opts = InitOptions {
+            update_registry: true,
+            ..opts.clone()
+        };
+        let update_report = init_project(&update_opts).unwrap();
+        assert!(!update_report.config_written);
+        assert_eq!(update_report.from_bib, 2);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            custom_config
+        );
+        assert_eq!(
+            std::fs::read_to_string(&registry_path)
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+        assert!(tmp_files_in(&root).is_empty(), "leftover tmp files");
+
+        // 3. --force overwrites both files and leaves no .tmp files
+        let force_opts = InitOptions {
+            force: true,
+            update_registry: false,
+            ..opts
+        };
+        let force_report = init_project(&force_opts).unwrap();
+        assert!(force_report.config_written);
+        assert_eq!(force_report.from_bib, 2);
+        assert!(
+            !std::fs::read_to_string(&config_path)
+                .unwrap()
+                .contains("# custom comment")
+        );
+        assert!(tmp_files_in(&root).is_empty(), "leftover tmp files");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn init_project_cleans_up_staging_tmp_file_on_rename_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "claimcheck-init-atomic-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let reg_case = root.join("registry_is_dir");
+        let cfg_case = root.join("config_is_dir");
+        std::fs::create_dir_all(reg_case.join("references.jsonl")).unwrap();
+        std::fs::create_dir_all(cfg_case.join("research.toml")).unwrap();
+
+        let bib_reg = reg_case.join("refs.bib");
+        std::fs::write(
+            &bib_reg,
+            "@article{k1, title={Paper}, author={Ada Lovelace}, year=2025}\n",
+        )
+        .unwrap();
+
+        let reg_err = init_project(&InitOptions {
+            root: reg_case.clone(),
+            config_path: reg_case.join("research.toml"),
+            registry_path: reg_case.join("references.jsonl"),
+            bib: Some(bib_reg),
+            sources: None,
+            paths: Vec::new(),
+            depth: None,
+            force: false,
+            update_registry: true,
+        })
+        .unwrap_err();
+        assert!(
+            reg_err.to_string().contains("cannot write registry"),
+            "{reg_err}"
+        );
+        assert!(
+            tmp_files_in(&reg_case).is_empty(),
+            "stale tmp files after registry rename failure: {:?}",
+            tmp_files_in(&reg_case)
+        );
+        assert!(reg_case.join("references.jsonl").is_dir());
+
+        let bib_cfg = cfg_case.join("refs.bib");
+        std::fs::write(
+            &bib_cfg,
+            "@article{k1, title={Paper}, author={Ada Lovelace}, year=2025}\n",
+        )
+        .unwrap();
+
+        let cfg_err = init_project(&InitOptions {
+            root: cfg_case.clone(),
+            config_path: cfg_case.join("research.toml"),
+            registry_path: cfg_case.join("references.jsonl"),
+            bib: Some(bib_cfg),
+            sources: None,
+            paths: Vec::new(),
+            depth: None,
+            force: true,
+            update_registry: false,
+        })
+        .unwrap_err();
+        assert!(
+            cfg_err.to_string().contains("cannot write config"),
+            "{cfg_err}"
+        );
+        assert!(
+            tmp_files_in(&cfg_case).is_empty(),
+            "stale tmp files after config rename failure: {:?}",
+            tmp_files_in(&cfg_case)
+        );
+        assert!(cfg_case.join("research.toml").is_dir());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_atomically_handles_missing_filename_and_replaces_existing_file() {
+        let err = write_atomically(Path::new(""), b"x").unwrap_err();
+        assert!(err.to_string().contains("no file name"), "{err}");
+
+        let root = std::env::temp_dir().join(format!(
+            "claimcheck-write-atomic-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("target.txt");
+        write_atomically(&target, b"first version").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first version");
+        assert!(tmp_files_in(&root).is_empty());
+
+        write_atomically(&target, b"second version").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second version");
+        assert!(tmp_files_in(&root).is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

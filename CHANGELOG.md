@@ -2,6 +2,11 @@
 
 Notable changes to `claimcheck`, in reverse chronological order.
 
+## 0.17.3 — 2027-01-02
+
+- Write `references.jsonl` and `research.toml` atomically in `claimcheck init` via unique sibling staging files synced before rename, cleaning up staging files on write, sync, or rename errors (`#44`).
+- Add `AGENTS.md` and a Tier-1 public-repository structural hygiene check (`scripts/check_public_hygiene.py`) to CI (`#43`).
+
 ## 0.17.2 — 2026-12-31
 
 - Map BibTeX/BibLaTeX entry types in `claimcheck init` onto the valid `rf.reference/1` `type` vocabulary (`paper`, `dataset`, `software`, `web`, `standard`, `other`) (`#36`).

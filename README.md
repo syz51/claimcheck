@@ -67,7 +67,7 @@ This exits with status `1` (`5` errors, `0` warnings) showing side-by-side quote
 ```yaml
 - name: Check citations and quotes
   run: |
-    version="0.17.2"
+    version="0.17.3"
     archive="claimcheck-${version}-x86_64-unknown-linux-gnu.tar.gz"
     mkdir -p "$RUNNER_TEMP/claimcheck"
     curl -fsSL -o "$RUNNER_TEMP/claimcheck/${archive}" "https://github.com/syz51/claimcheck/releases/download/v${version}/${archive}"
